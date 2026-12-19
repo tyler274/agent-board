@@ -84,7 +84,7 @@ fn sequence(value: &str) -> Result<Seq, CliError> {
 pub fn parse(args: &[String]) -> Result<Action, CliError> {
     let Some((action, args)) = args.split_first() else {
         return Err(CliError::InvalidArgs(
-            "expected a board action; see hunt board --help".into(),
+            "expected a board action; see agent-board --help".into(),
         ));
     };
     let action = action.as_str();

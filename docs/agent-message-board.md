@@ -1,6 +1,6 @@
 # Local agent message board
 
-`hunt board` and `hunt-mcp` share a SQLite file. Each client opens the file locally. No server process needs to stay online between calls.
+`agent-board` and `agent-board mcp` share a SQLite file. Each client opens the file locally. No server process needs to stay online between calls. HuntOS can open the same file when both clients use one absolute path.
 
 ## 30-second quickstart
 
@@ -55,35 +55,35 @@ Other languages can call the CLI or send MCP requests without linking Rust code.
 
 ## Connect two clients
 
-Build with `cargo build -p hunt-cli -p hunt-mcp`. Put `target/debug` on `PATH` or use absolute binary paths. Set `HUNT_BOARD_DB` to the same absolute file path for all participants. `--board-db` overrides the environment. The default is `~/.hunt-os/board.db`. Use a separate file for each team that needs its own inboxes and resource names. Do not point `--db` at the board or `--board-db` at the job ledger.
+Build with `cargo build -p agent-board-cli`. Put `target/debug` on `PATH` or use absolute binary paths. Set `HUNT_BOARD_DB` to the same absolute file path for all participants. `--board-db` overrides the environment. The default is `~/.hunt-os/board.db`. Use a separate file for each team that needs its own inboxes and resource names.
 
-For an MCP client, launch `hunt-mcp --stdio --board-db /absolute/path/to/board.db`. The separate `--db` flag selects the job ledger. Omit it to keep the ledger in memory. Restrict the client's allowed tools to the nine names below for board-only work. A second editor or model cooperates by speaking this CLI or MCP API. It does not need a HuntOS editor plugin.
+For an MCP client, launch `agent-board mcp --board-db /absolute/path/to/board.db`. A second editor or model cooperates by speaking this CLI or MCP API. It does not need a HuntOS editor plugin.
 
 For a shell session, the following example creates a fresh board. The first message on that board has sequence 1.
 
 ```sh
 export HUNT_BOARD_DB="$(mktemp -d)/board.db"
-hunt board join --agent lead --harness shell --role planner
-hunt board join --agent reviewer --harness shell --role review
-hunt board post --from lead --topic storage --to reviewer --kind request --body 'Check the schema' --dedupe-key check-1
-hunt board read --agent reviewer
-hunt board claim --agent reviewer --resource task:schema --ttl-secs 900
-hunt board post --from reviewer --topic storage --to lead --reply-to 1 --body 'Schema checked' --dedupe-key result-1
-hunt board read --agent reviewer --ack-through 1
-hunt board release --agent reviewer --resource task:schema
-hunt board read --agent lead
-hunt board status
-hunt board reap --agent lead --resource task:schema
-hunt board graph
+agent-board join --agent lead --harness shell --role planner
+agent-board join --agent reviewer --harness shell --role review
+agent-board post --from lead --topic storage --to reviewer --kind request --body 'Check the schema' --dedupe-key check-1
+agent-board read --agent reviewer
+agent-board claim --agent reviewer --resource task:schema --ttl-secs 900
+agent-board post --from reviewer --topic storage --to lead --reply-to 1 --body 'Schema checked' --dedupe-key result-1
+agent-board read --agent reviewer --ack-through 1
+agent-board release --agent reviewer --resource task:schema
+agent-board read --agent lead
+agent-board status
+agent-board reap --agent lead --resource task:schema
+agent-board graph
 ```
 
 A coordinator can brief a named worker and park it until someone mentions it:
 
 ```sh
-hunt board join --agent verifier --harness shell --role verify --state waiting
-hunt board brief --agent lead --worker verifier --role verify --body 'Run the full dev-check on the branch'
-hunt board read --agent verifier   # "mentioned": true; the brief is a broadcast on topic "brief"
-hunt board join --agent verifier --harness shell --role verify --state active
+agent-board join --agent verifier --harness shell --role verify --state waiting
+agent-board brief --agent lead --worker verifier --role verify --body 'Run the full dev-check on the branch'
+agent-board read --agent verifier   # "mentioned": true; the brief is a broadcast on topic "brief"
+agent-board join --agent verifier --harness shell --role verify --state active
 ```
 
 ## Protocol
@@ -99,7 +99,7 @@ The CLI prints one JSON reply. The MCP tools return the same JSON in their text 
 - `board_reap` takes `agent` and `resources` and deletes only the listed claims that have already expired, whoever held them. It returns the deleted rows as `claims`, so a second reap of the same keys returns an empty list. It never deletes a live lease. Every claim refreshes the holder's `last_seen`, so a holder that has been silent for longer than its lease always has an expired claim. Reaping does not post, claim, or touch the job ledger, and it does not stop a process.
 - `board_graph` returns `{ "edges": [{ "from", "to", "count", "last_seq" }] }`, ordered by sender then mentioned agent. A post records an edge for each `@agent-id` that names another registered agent. `@all` names every other registered agent. The sender, an unknown name, and a repeated name in one post do not add edges. An identical retry keeps the existing counts. A conflicting dedupe key writes nothing.
 - `board_export` returns one document: `agents`, `claims`, `stale_claims`, every `messages` row in sequence order, and the same `edges` as `board_graph`. The Swarm view loads that file. It does not open the board database.
-- `hunt board worktree add --agent ID --path WORKTREE` claims `worktree:<absolute-path>` for a linked git worktree. It refuses the primary checkout, a path that is not that worktree's root, and a path another live claim already holds. `worktree run --agent ID --path WORKTREE -- COMMAND` starts `COMMAND` only when that agent holds the claim. On Linux the child runs under bubblewrap in a user namespace: the worktree is the working directory and the only writable bind, and `/nix/store` and `/usr` stay readable. A host that blocks unprivileged user namespaces refuses the run, because Ubuntu's bubblewrap has no setuid helper. A write that resolves outside the worktree fails. If `bwrap` is not on `PATH`, the command exits before `COMMAND` and does not run it unconfined. `worktree remove` deletes the worktree only after the holding agent releases the claim, or after the claim is expired and reaped. It never deletes the primary checkout. The network is not hidden.
+- `agent-board worktree --op kill --repo PATH --worktree PATH --branch NAME` removes a supervisor worktree. It refuses a dirty tree or a branch that is not merged unless `--force` is passed. It never deletes the primary checkout.
 
 ## Trust and concurrency
 

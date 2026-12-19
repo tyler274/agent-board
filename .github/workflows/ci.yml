@@ -1,0 +1,297 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 10 * * 1'
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Never declare `env: ACT: ''` here. Determinate nix-installer checks whether
+# $ACT is present. nektos/act sets ACT=true for local container runs.
+
+jobs:
+  scope:
+    name: Select CI scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      rust: ${{ steps.select.outputs.rust }}
+      wasm: ${{ steps.select.outputs.wasm }}
+      deps: ${{ steps.select.outputs.deps }}
+      nix: ${{ steps.select.outputs.nix }}
+      docs: ${{ steps.select.outputs.docs }}
+      full: ${{ steps.select.outputs.full }}
+    steps:
+      - name: Check out repository (full history for merge-base diff)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths into CI DAG flags
+        id: select
+        run: python3 scripts/ci-scope.py select
+
+  fast-gates:
+    name: Format, Zero-PII & CI self-tests
+    needs: [scope]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain (GitHub runner)
+        if: env.ACT == ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Check shell and Python script syntax
+        run: |
+          shopt -s nullglob
+          for s in scripts/*.sh; do
+            bash -n "$s"
+          done
+          python3 -m py_compile scripts/check-pii.py scripts/ci-scope.py
+
+      - name: Run Zero-PII repository guard
+        run: python3 scripts/check-pii.py .
+
+  cargo-deny:
+    name: Dependency advisories, licenses & bans
+    needs: [scope]
+    if: needs.scope.outputs.deps == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Run cargo-deny action (GitHub runner)
+        if: env.ACT == ''
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+          command-arguments: advisories bans licenses sources
+
+      - name: Run local cargo-deny (act)
+        if: env.ACT != ''
+        run: cargo deny --all-features check advisories bans licenses sources
+
+  rust-clippy-host:
+    name: Rust Clippy (host workspace)
+    needs: [scope, fast-gates]
+    if: needs.scope.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install fast Linux linker (GitHub runner)
+        if: env.ACT == ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install pinned Rust toolchain (GitHub runner)
+        if: env.ACT == ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+
+      - name: Restore split Cargo cache (clippy-host)
+        if: env.ACT == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "clippy-host"
+          cache-on-failure: true
+
+      - name: Run host Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  rust-clippy-wasm:
+    name: Rust Clippy (wasm32 target)
+    needs: [scope, fast-gates]
+    if: needs.scope.outputs.wasm == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain + wasm32 (GitHub runner)
+        if: env.ACT == ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Restore split Cargo cache (clippy-wasm)
+        if: env.ACT == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "clippy-wasm"
+          cache-on-failure: true
+
+      - name: Run wasm32 Clippy (-D warnings)
+        run: cargo clippy -p agent-board --no-default-features --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Prove wasm32 build has no sqlite or host crates
+        run: |
+          tree=$(cargo tree -p agent-board --no-default-features --target wasm32-unknown-unknown --edges normal --prefix none)
+          printf '%s\n' "$tree"
+          if printf '%s\n' "$tree" | grep -E '^(agent-board-sqlite|sea-orm|sea-orm-migration|tokio|libsqlite3-sys|sqlx) '; then
+            echo "wasm32 agent-board pulled a sqlite or host crate" >&2
+            exit 1
+          fi
+
+  rust-test:
+    name: Rust tests (unit and interop)
+    needs: [scope, fast-gates]
+    if: needs.scope.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install fast Linux linker (GitHub runner)
+        if: env.ACT == ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install pinned Rust toolchain (GitHub runner)
+        if: env.ACT == ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Restore split Cargo cache (test)
+        if: env.ACT == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "test"
+          cache-on-failure: true
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  docs:
+    name: Documentation links
+    needs: [scope]
+    if: needs.scope.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install lychee
+        if: env.ACT == ''
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --offline --no-progress './**/*.md'
+          fail: true
+
+      - name: Check local documentation links (act)
+        if: env.ACT != ''
+        run: lychee --offline --no-progress './**/*.md'
+
+  nix-devshell:
+    name: Nix flake & devShell verification
+    needs: [scope, fast-gates]
+    if: needs.scope.outputs.nix == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Determinate Nix
+        if: env.ACT == ''
+        uses: DeterminateSystems/nix-installer-action@v22
+
+      - name: Enable Magic Nix Cache
+        if: env.ACT == ''
+        uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+
+      - name: Wait for Nix store readiness
+        run: timeout 120 bash -c 'until nix store info 2>/dev/null; do sleep 1; done'
+
+      - name: Evaluate flake and verify devShell toolchain
+        run: |
+          nix flake check --no-build
+          nix develop --command rustc --version
+          nix develop --command cargo deny --version
+          nix develop --command python3 --version
+
+  result:
+    name: CI result
+    if: always()
+    needs:
+      - scope
+      - fast-gates
+      - cargo-deny
+      - rust-clippy-host
+      - rust-clippy-wasm
+      - rust-test
+      - docs
+      - nix-devshell
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Require every selected CI DAG job to pass
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-scope.py result

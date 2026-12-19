@@ -1,4 +1,4 @@
-# cargo-deny dependency guardrails for HuntOS CI.
+# cargo-deny dependency guardrails for agent-board CI.
 # Run: cargo deny --all-features check advisories bans licenses sources
 
 [graph]
@@ -24,11 +24,6 @@ allow = [
     "MPL-2.0",
 ]
 confidence-threshold = 0.93
-# Leptos's `server_fn` hashes server-function names with xxhash-rust, which is
-# Boost-licensed (BSL-1.0, OSI-approved and permissive). Allowed for that crate only.
-exceptions = [
-    { allow = ["BSL-1.0"], crate = "xxhash-rust" },
-]
 
 [bans]
 multiple-versions = "warn"

@@ -1,0 +1,6 @@
+# Reuse a locally built or cached agent-board CI image without forcing GHCR pulls.
+--pull=false
+# Bind-mount the repository so Cargo artifacts stay inspectable locally.
+--bind
+# Map ubuntu-24.04 workflow jobs to the agent-board CI container image.
+-P ubuntu-24.04=ghcr.io/tyler274/agent-board-ci:latest

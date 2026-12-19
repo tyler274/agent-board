@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-board",
+    "crates/agent-board-cli",
+    "crates/local-sqlite",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+getrandom = "0.4"
+sea-orm = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "runtime-tokio", "macros"] }
+sea-orm-migration = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+disallowed_methods = "warn"
+fn_params_excessive_bools = "warn"
+map_err_ignore = "warn"
+struct_excessive_bools = "warn"
+todo = "warn"
+unimplemented = "warn"
+unused_result_ok = "warn"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

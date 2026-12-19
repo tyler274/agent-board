@@ -77,4 +77,4 @@ Use `cargo add agent-board --no-default-features` for Serde commands and replies
 
 Use a private directory on a local filesystem. Keep the database and its WAL files out of version control. Agent IDs are not authentication, and directed messages are not encrypted. Do not store secrets. The SQLite API blocks the calling thread; use a blocking worker in async applications.
 
-[CLI and MCP integration](https://github.com/tyler274/hunt-os/blob/main/docs/agent-message-board.md) · [API reference](https://docs.rs/agent-board) · MIT
+[CLI and MCP integration](https://github.com/tyler274/agent-board/blob/main/docs/agent-message-board.md) · [API reference](https://docs.rs/agent-board) · MIT
