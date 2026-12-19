@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 
 use crate::store::BoardStore;
 use crate::{
-    AgentId, AgentState, ArtifactKind, BoardCommand, BoardError, BoardReply, GroupId, GroupStatus,
-    MessageKind, ResourceKey, Seq, StoreError, TaskId, TaskPriority, TaskStatus, Topic,
+    AgentId, AgentState, ArtifactKind, BoardCommand, BoardError, BoardReply, ChannelOp, GroupId,
+    GroupStatus, MemberAuthority, MessageKind, ResourceKey, Seq, StoreError, TaskId, TaskPriority,
+    TaskStatus, Topic, WorkspaceMode,
 };
 
 const POLL_FLOOR: Duration = Duration::from_millis(50);
@@ -33,12 +34,14 @@ pub enum ToolError {
     Board(#[from] BoardError),
     #[error("board database operation failed")]
     Store(#[source] StoreError),
+    #[error("{0}")]
+    SchemaNewerThanBinary(String),
     #[error("board reply could not be encoded")]
     Encode(#[source] serde_json::Error),
 }
 
-/// The twelve coordination tools. Schemas reject unknown fields.
-pub fn tools() -> [BoardTool; 12] {
+/// The nineteen board tools. Schemas reject unknown fields.
+pub fn tools() -> [BoardTool; 19] {
     let agent = json!({
         "type": "string",
         "pattern": "^[A-Za-z0-9._-]+$",
@@ -110,13 +113,17 @@ pub fn tools() -> [BoardTool; 12] {
                     "maxLength": 8192,
                     "description": "1–8192 UTF-8 bytes"
                 },
-                "dedupe_key": {"anyOf": [label.clone(), {"type": "null"}]}
+                "dedupe_key": {"anyOf": [label.clone(), {"type": "null"}]},
+                "channel": {"anyOf": [
+                    {"type": "string", "minLength": 1, "maxLength": 24},
+                    {"type": "null"}
+                ]}
             }),
         ),
         read_tool(agent.clone(), topic.clone(), seq.clone()),
         tool(
             "board_wait",
-            "Park a registered agent until a new message arrives or the timeout elapses. Does not launch a process.",
+            "Park a registered agent until a new message arrives or the timeout elapses. The reply records wake_reason as mention, broadcast, or timeout. Does not launch a process.",
             &["agent"],
             json!({
                 "agent": agent.clone(),
@@ -234,10 +241,109 @@ pub fn tools() -> [BoardTool; 12] {
                 "mention_secs": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 300}
             }),
         ),
+        tool(
+            "board_join",
+            "Register or refresh an agent on the local board, as active (default), waiting, or stopped.",
+            &["agent", "harness", "role"],
+            json!({
+                "agent": agent.clone(),
+                "harness": label.clone(),
+                "role": label.clone(),
+                "state": {"type": "string", "enum": ["active", "waiting", "stopped"], "default": "active"},
+                "model": {"anyOf": [label.clone(), {"type": "null"}]},
+                "workspace_mode": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["inherit", "share", "branch"]},
+                        {"type": "null"}
+                    ]
+                },
+                "workspace_path": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1, "maxLength": 512},
+                        {"type": "null"}
+                    ]
+                },
+                "spawned_by": {"anyOf": [agent.clone(), {"type": "null"}]},
+                "fork_from": {"anyOf": [agent.clone(), {"type": "null"}]},
+                "parked_on": {"anyOf": [seq.clone(), {"type": "null"}]}
+            }),
+        ),
+        tool(
+            "board_title",
+            "Set the board title returned by status, join, and export.",
+            &["title"],
+            json!({
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "1–128 UTF-8 bytes"
+                }
+            }),
+        ),
+        tool(
+            "board_model",
+            "Change a member's model. Only the coordinator, the target, or the recorded owner may do so.",
+            &["authority", "target", "model"],
+            json!({
+                "authority": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "coordinator, or the calling agent id"
+                },
+                "target": agent.clone(),
+                "model": label.clone()
+            }),
+        ),
+        tool(
+            "board_kill",
+            "End a member. Only the coordinator, the target, or the recorded owner may do so. Terminal.",
+            &["authority", "target"],
+            json!({
+                "authority": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "coordinator, or the calling agent id"
+                },
+                "target": agent.clone()
+            }),
+        ),
+        tool(
+            "board_graph",
+            "Return who mentioned whom, weighted by post count, plus task edges and live claims.",
+            &[],
+            json!({}),
+        ),
+        tool(
+            "board_export",
+            "Return agents, live claims, stale claims, every message, and mention edges as one document. It contains no database path.",
+            &[],
+            json!({}),
+        ),
+        tool(
+            "board_channel",
+            "Create, subscribe, unsubscribe, list, or archive a board channel.",
+            &["agent", "op"],
+            json!({
+                "agent": agent.clone(),
+                "op": {"type": "string", "enum": ["create", "subscribe", "unsubscribe", "list", "archive"]},
+                "channel": {"anyOf": [
+                    {"type": "string", "minLength": 1, "maxLength": 24},
+                    {"type": "null"}
+                ]},
+                "topic": {"anyOf": [
+                    {"type": "string", "maxLength": 256},
+                    {"type": "null"}
+                ]},
+                "member": {"anyOf": [agent, {"type": "null"}]}
+            }),
+        ),
     ]
 }
 
-/// Look up one of the twelve tools by name.
+/// Look up one of the nineteen tools by name.
 pub fn find(name: &str) -> Option<BoardTool> {
     tools().into_iter().find(|spec| spec.name == name)
 }
@@ -261,6 +367,7 @@ pub fn command(name: &str, args: &Value) -> Result<ToolCall, ToolError> {
             kind: kind(fields.get("kind"))?,
             body: required_text(fields, "body", 8192)?,
             dedupe_key: optional_text(fields, "dedupe_key", 128)?,
+            channel: optional_text(fields, "channel", 24)?,
         }),
         "board_read" => ToolCall::Command(BoardCommand::Read {
             agent: required(fields, "agent", agent_id)?,
@@ -270,6 +377,7 @@ pub fn command(name: &str, args: &Value) -> Result<ToolCall, ToolError> {
             seqs: seqs(fields.get("seqs"))?,
             mentions_only: flag(fields, "mentions_only")?,
             limit: limit(fields)?,
+            channel: optional_text(fields, "channel", 24)?,
         }),
         "board_wait" => ToolCall::Wait(WaitRequest {
             agent: required(fields, "agent", agent_id)?,
@@ -304,6 +412,39 @@ pub fn command(name: &str, args: &Value) -> Result<ToolCall, ToolError> {
         "board_monitor" => ToolCall::Command(BoardCommand::CheckStall {
             silence_secs: u32_field(fields, "silence_secs", 300, 1, 86_400)?,
             mention_secs: u32_field(fields, "mention_secs", 300, 1, 86_400)?,
+        }),
+        "board_join" => ToolCall::Command(BoardCommand::Join {
+            agent: required(fields, "agent", agent_id)?,
+            harness: required_text(fields, "harness", 128)?,
+            role: required_text(fields, "role", 128)?,
+            state: optional_state(fields)?.unwrap_or_default(),
+            model: optional_text(fields, "model", 128)?,
+            workspace_mode: optional_workspace_mode(fields)?,
+            workspace_path: optional_text(fields, "workspace_path", 512)?,
+            spawned_by: optional(fields, "spawned_by", agent_id)?,
+            fork_from: optional(fields, "fork_from", agent_id)?,
+            parked_on: optional_seq(fields, "parked_on")?,
+        }),
+        "board_title" => ToolCall::Command(BoardCommand::SetTitle {
+            title: required_text(fields, "title", 128)?,
+        }),
+        "board_model" => ToolCall::Command(BoardCommand::SetModel {
+            authority: member_authority(fields)?,
+            target: required(fields, "target", agent_id)?,
+            model: required_text(fields, "model", 128)?,
+        }),
+        "board_kill" => ToolCall::Command(BoardCommand::Kill {
+            authority: member_authority(fields)?,
+            target: required(fields, "target", agent_id)?,
+        }),
+        "board_graph" => ToolCall::Command(BoardCommand::Graph),
+        "board_export" => ToolCall::Command(BoardCommand::Export),
+        "board_channel" => ToolCall::Command(BoardCommand::Channel {
+            agent: required(fields, "agent", agent_id)?,
+            op: ChannelOp::parse(required_str(fields, "op")?).map_err(ToolError::from)?,
+            channel: optional_text(fields, "channel", 24)?,
+            topic: optional_text(fields, "topic", 256)?,
+            member: optional(fields, "member", agent_id)?,
         }),
         _ => return Err(ToolError::InvalidArguments),
     };
@@ -368,6 +509,7 @@ fn wait(store: &BoardStore, request: &WaitRequest) -> Result<Value, ToolError> {
                 seqs: Vec::new(),
                 mentions_only: request.mentions_only,
                 limit: 50,
+                channel: None,
             })
             .map_err(store_error)?;
         let woke = matches!(&reply, BoardReply::Messages { messages, .. } if !messages.is_empty());
@@ -382,9 +524,16 @@ fn wait(store: &BoardStore, request: &WaitRequest) -> Result<Value, ToolError> {
         delay = (delay * 2).min(POLL_CEILING);
     };
     park(store, &request.agent, AgentState::Active, None)?;
+    let wake_reason = match &reply {
+        BoardReply::Messages { messages, .. } => store
+            .wake_reason(&request.agent, messages)
+            .map_err(store_error)?,
+        _ => "timeout",
+    };
     let mut value = serde_json::to_value(reply).map_err(ToolError::Encode)?;
     if let Some(object) = value.as_object_mut() {
         object.insert("outcome".into(), Value::from(outcome));
+        object.insert("wake_reason".into(), Value::from(wake_reason));
     }
     Ok(value)
 }
@@ -493,6 +642,9 @@ fn reply(value: BoardReply) -> Result<Value, ToolError> {
 fn store_error(error: StoreError) -> ToolError {
     match error {
         StoreError::Board(reason) => ToolError::Board(reason),
+        schema @ StoreError::SchemaNewerThanBinary { .. } => {
+            ToolError::SchemaNewerThanBinary(schema.to_string())
+        }
         other => ToolError::Store(other),
     }
 }
@@ -509,7 +661,11 @@ fn read_tool(agent: Value, topic: Value, seq: Value) -> BoardTool {
             "since": {"anyOf": [seq, {"type": "null"}]},
             "seqs": {"type": "array", "maxItems": 200, "items": seq},
             "mentions_only": {"type": "boolean", "default": false},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            "channel": {"anyOf": [
+                {"type": "string", "minLength": 1, "maxLength": 24},
+                {"type": "null"}
+            ]}
         }),
     );
     spec.input_schema["not"] = json!({
@@ -697,6 +853,50 @@ fn flag(fields: &serde_json::Map<String, Value>, key: &str) -> Result<bool, Tool
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(ToolError::InvalidArguments),
+    }
+}
+
+fn member_authority(fields: &serde_json::Map<String, Value>) -> Result<MemberAuthority, ToolError> {
+    let raw = required_str(fields, "authority")?;
+    if raw.len() > 64 {
+        return Err(ToolError::Board(BoardError::Invalid("authority")));
+    }
+    if raw == "coordinator" {
+        return Ok(MemberAuthority::parse(None));
+    }
+    Ok(MemberAuthority::parse(Some(
+        AgentId::parse(raw).map_err(ToolError::from)?,
+    )))
+}
+
+fn optional_state(
+    fields: &serde_json::Map<String, Value>,
+) -> Result<Option<AgentState>, ToolError> {
+    match fields.get("state") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let raw = value.as_str().ok_or(ToolError::InvalidArguments)?;
+            let state = AgentState::parse(raw).map_err(ToolError::from)?;
+            if !matches!(
+                state,
+                AgentState::Active | AgentState::Waiting | AgentState::Stopped
+            ) {
+                return Err(ToolError::Board(BoardError::Invalid("state")));
+            }
+            Ok(Some(state))
+        }
+    }
+}
+
+fn optional_workspace_mode(
+    fields: &serde_json::Map<String, Value>,
+) -> Result<Option<WorkspaceMode>, ToolError> {
+    match fields.get("workspace_mode") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let raw = value.as_str().ok_or(ToolError::InvalidArguments)?;
+            WorkspaceMode::parse(raw).map(Some).map_err(ToolError::from)
+        }
     }
 }
 

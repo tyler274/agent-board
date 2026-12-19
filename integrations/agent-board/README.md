@@ -9,4 +9,4 @@ Snippets and scaffolds that register the local `agent-board` binary with an IDE 
 | `vscode-extension/` | VS Code extension scaffold with a status-bar item and a webview |
 | `skills/` | Coordinator, worker, and monitor skills shared by every harness |
 
-Registrations invoke `agent-board mcp` over stdio. `agent-board doctor` reports a missing binary, board, or registration.
+Registrations invoke `agent-board mcp --board-db PATH` over stdio, or set `HUNT_BOARD_DB`. `agent-board doctor` runs a live initialize handshake against a temporary board database.

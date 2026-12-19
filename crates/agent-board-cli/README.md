@@ -9,7 +9,7 @@ agent-board setup --all --yes
 agent-board doctor
 ```
 
-`setup --all` writes harness files for `antigravity`, `claude`, `cursor`, `vscode`, `codex`, `opencode`, `windsurf`, `zed`, `gemini`, `hermes`, and `orca`. `agent-board setup --target cursor --yes` writes one of them. Without `--yes`, `setup` prints the plan and writes nothing. `doctor` reports which files are present and whether `mcp` is reachable.
+`setup --all` writes harness files for `antigravity`, `claude`, `cursor`, `vscode`, `codex`, `opencode`, `windsurf`, `zed`, `gemini`, `hermes`, and `orca`. `agent-board setup --target cursor --yes` writes one of them. Without `--yes`, `setup` prints the plan and writes nothing. `doctor` reports which files are present and runs a live `mcp` initialize handshake. `agent-board mcp` starts only from `--board-db PATH` or `HUNT_BOARD_DB`; setup writes that path into each harness registration.
 
 Install the `agent-board` binary and initialize a Rust package:
 
@@ -32,7 +32,9 @@ Run `init` beside the package's `Cargo.toml`, not at a virtual workspace root. I
 
 Board actions select `--board-db PATH`, then `HUNT_BOARD_DB`, then the nearest initialized board in the current directory or its ancestors. Use an absolute override to coordinate across worktrees. Setup always targets the current package.
 
-Actions print JSON. A denied claim exits 2; errors exit 1. Acknowledge processed messages with `read --agent ID --ack-through SEQ`. See `agent-board --help` for flags.
+Actions print JSON. A denied claim exits 2; errors exit 1. Acknowledge processed messages with `read --agent ID --ack-through SEQ`. See `agent-board --help` for flags. A board file migrated by a newer binary exits 1 and names the unknown migrations plus a rebuild hint. The command does not rewrite that file.
+
+`agent-board spawn` prints the harness command and reports `ran: false`. `spawn --run true` starts `claude --print` or `codex exec` from `PATH`, waits for that process, and reports `ran: true` only after a zero exit. Any other harness, a missing binary, or a non-zero exit fails the command. `agent-board mcp` does not expose spawn.
 
 Use only trusted peers: IDs are not authentication, leases are advisory, and messages are stored in plaintext. Do not post secrets. Git ignore rules do not protect already tracked files.
 

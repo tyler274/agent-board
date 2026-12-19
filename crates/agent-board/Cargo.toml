@@ -27,10 +27,17 @@ serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 getrandom.workspace = true
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [[test]]
 name = "board"
+required-features = ["sqlite"]
+
+[[test]]
+name = "wait"
 required-features = ["sqlite"]
 
 [lints]

@@ -8,18 +8,22 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    assemble_overview, brief_body, report as stall_report, AgentId, AgentState, Artifact,
-    ArtifactKind, BoardAgent, BoardClaim, BoardCommand, BoardEdge, BoardError, BoardMessage,
-    BoardReply, GroupId, GroupStatus, MemberAuthority, MessageKind, Overview, OverviewGroup,
+    assemble_overview, brief_body, channel_mention_calls, channel_mentions,
+    default_channel_visible, post_channel, read_channel, report as stall_report,
+    sees_every_channel, AgentId, AgentState, Artifact, ArtifactKind, BoardAgent, BoardClaim,
+    BoardCommand, BoardEdge, BoardError, BoardMessage, BoardReply, ChannelInfo, ChannelOp,
+    ChannelSight, GroupId, GroupStatus, MemberAuthority, MessageKind, Overview, OverviewGroup,
     ResourceKey, Seq, StallInput, Task, TaskEdge, TaskId, TaskPriority, TaskStatus, Topic,
-    UnackedMention, WorkspaceMode, BRIEF_TOPIC,
+    UnackedMention, WorkspaceMode, ALL_CHANNELS, BRIEF_TOPIC, MAIN_CHANNEL,
 };
 use sea_orm::{
     sea_query::{Expr, OnConflict},
     ActiveModelTrait, ColumnTrait, Condition, Database, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, NotSet, QueryFilter, QueryOrder, QuerySelect, Set,
+    EntityName, EntityTrait, NotSet, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
-use sea_orm_migration::{MigratorTrait, SchemaManager};
+use sea_orm_migration::{
+    seaql_migrations, IntoSchemaManagerConnection, MigratorTrait, SchemaManager,
+};
 
 use local_sqlite::{file_options, immediate, StoreRuntime};
 
@@ -35,11 +39,58 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Backend(String),
+    #[error(
+        "database schema is newer than this binary (unknown migrations: {}); \
+         rebuild from current main",
+        unknown.join(", ")
+    )]
+    SchemaNewerThanBinary { unknown: Vec<String> },
 }
-use entities::{agent, artifact, claim, group, mention, message, meta, task};
+use entities::{
+    agent, artifact, channel, channel_member, claim, group, mention, message, meta, task,
+};
 
 const TITLE_KEY: &str = "title";
 const GOAL_KEY: &str = "goal";
+
+/// Reads applied migration versions from `seaql_migrations` without creating the table.
+async fn applied_migrations<'c, C>(conn: &'c C) -> Result<Vec<String>, StoreError>
+where
+    C: sea_orm::ConnectionTrait,
+    &'c C: IntoSchemaManagerConnection<'c>,
+{
+    if !SchemaManager::new(conn)
+        .has_table(seaql_migrations::Entity.table_name())
+        .await?
+    {
+        return Ok(Vec::new());
+    }
+    Ok(seaql_migrations::Entity::find()
+        .order_by_asc(seaql_migrations::Column::Version)
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|row| row.version)
+        .collect())
+}
+
+/// Refuses a board whose applied migrations this binary does not contain.
+fn check_schema_compatibility<I>(applied: I) -> Result<(), StoreError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let known = migration::known_migrations();
+    let mut unknown: Vec<String> = applied
+        .into_iter()
+        .filter(|version| !known.iter().any(|known| known == version))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort();
+    unknown.dedup();
+    Err(StoreError::SchemaNewerThanBinary { unknown })
+}
 
 /// Resolve an explicit path, `HUNT_BOARD_DB`, or the default `~/.hunt-os/board.db`.
 /// Without a home directory the default is relative to the working directory.
@@ -98,6 +149,7 @@ impl BoardStore {
                     "cannot open a ledger as a board".into(),
                 ));
             }
+            check_schema_compatibility(applied_migrations(&tx).await?)?;
             migration::Migrator::up(&tx, None).await?;
             tx.commit().await?;
             Ok::<_, StoreError>(db)
@@ -135,6 +187,57 @@ impl BoardStore {
             let reply = dispatch(&tx, cmd, clock()?).await?;
             tx.commit().await?;
             Ok(reply)
+        })
+    }
+
+    /// Why a wait page woke `agent`: `mention`, `broadcast`, or `timeout`.
+    ///
+    /// A personal call is a directed `to`, `@agent`, or a live `@#channel` that
+    /// calls on the agent. `@all` alone is a broadcast. An empty page is a timeout.
+    pub fn wake_reason(
+        &self,
+        agent: &AgentId,
+        messages: &[BoardMessage],
+    ) -> Result<&'static str, StoreError> {
+        if messages.is_empty() {
+            return Ok("timeout");
+        }
+        self.rt.run(async {
+            let tx = immediate(&self.db).await?;
+            let row = registered(&tx, agent).await?;
+            let memberships: Vec<String> = channel_member::Entity::find()
+                .filter(channel_member::Column::AgentId.eq(row.id.as_str()))
+                .all(&tx)
+                .await?
+                .into_iter()
+                .map(|member| member.channel)
+                .collect();
+            let sees_all = sees_every_channel(&row.role, &row.id);
+            let active: Vec<String> = channel::Entity::find()
+                .filter(channel::Column::Archived.eq(false))
+                .all(&tx)
+                .await?
+                .into_iter()
+                .map(|channel| channel.name)
+                .collect();
+            tx.commit().await?;
+            for message in messages {
+                if message.to.as_ref() == Some(agent) {
+                    return Ok("mention");
+                }
+                if mention_targets(&message.body)
+                    .iter()
+                    .any(|target| target == agent.as_str())
+                {
+                    return Ok("mention");
+                }
+                if channel_mention_calls(&message.body, &memberships, sees_all, |name| {
+                    active.iter().any(|live| live == name)
+                }) {
+                    return Ok("mention");
+                }
+            }
+            Ok("broadcast")
         })
     }
 }
@@ -363,14 +466,15 @@ async fn dispatch(
         | BoardCommand::SetTaskStatus { agent, .. }
         | BoardCommand::SetGoal { agent, .. }
         | BoardCommand::UpsertGroup { agent, .. }
-        | BoardCommand::AddArtifact { agent, .. } => agent,
+        | BoardCommand::AddArtifact { agent, .. }
+        | BoardCommand::Channel { agent, .. } => agent,
     };
     let row = registered(tx, actor).await?;
     if AgentState::parse(&row.state)?.is_terminal() {
         return Err(BoardError::Killed.into());
     }
     let mut cursor = row.cursor.map(Seq::try_from).transpose()?;
-    let mut update: agent::ActiveModel = row.into();
+    let mut update: agent::ActiveModel = row.clone().into();
     update.last_seen = Set(now);
     let reply = match cmd {
         BoardCommand::Post {
@@ -380,7 +484,10 @@ async fn dispatch(
             kind,
             body,
             dedupe_key,
+            channel,
         } => {
+            let channel = post_channel(channel.as_deref())?;
+            require_post_channel(tx, &channel).await?;
             let candidate = message::ActiveModel {
                 seq: NotSet,
                 sender: Set(from.to_string()),
@@ -390,6 +497,7 @@ async fn dispatch(
                 body: Set(body),
                 dedupe_key: Set(dedupe_key),
                 created_at: Set(now),
+                channel: Set(channel),
             };
             post(tx, candidate, &from, kind, now).await?
         }
@@ -409,6 +517,7 @@ async fn dispatch(
                 body: Set(brief_body(&worker, &role, &body)),
                 dedupe_key: Set(None),
                 created_at: Set(now),
+                channel: Set(MAIN_CHANNEL.to_owned()),
             };
             post(tx, candidate, &agent, MessageKind::Request, now).await?
         }
@@ -420,17 +529,20 @@ async fn dispatch(
             seqs,
             mentions_only,
             limit,
+            channel,
         } => {
+            let selector = read_channel(channel.as_deref())?;
+            require_read_channel(tx, selector.as_deref()).await?;
+            let view = ChannelView::load(tx, &row, selector.as_deref()).await?;
             if seqs.is_empty() {
                 if let Some(ack) = ack_through.filter(|&ack| Some(ack) > cursor) {
-                    // Only an inbox sequence in the next page can move the global cursor.
-                    let page = inbox(&agent, cursor)
-                        .select_only()
-                        .column(message::Column::Seq)
-                        .limit(u64::from(crate::MAX_PAGE_SIZE))
-                        .into_tuple::<i64>()
-                        .all(tx)
-                        .await?;
+                    // Only a visible inbox sequence in the next page can move the global cursor.
+                    let page = visible_inbox(tx, &agent, cursor, &view, None, false)
+                        .await?
+                        .into_iter()
+                        .take(usize::from(crate::MAX_PAGE_SIZE))
+                        .map(|row| row.seq)
+                        .collect::<Vec<_>>();
                     if !page.contains(&ack.get()) {
                         return Err(BoardError::Invalid("ack_through").into());
                     }
@@ -439,29 +551,43 @@ async fn dispatch(
                 }
             }
             let rows = if seqs.is_empty() {
-                let floor = since.or(cursor);
-                let mut query = inbox(&agent, floor);
-                if let Some(topic) = topic {
-                    query = query.filter(message::Column::Topic.eq(topic.as_str()));
-                }
-                if mentions_only {
-                    let mentioned = mention_seqs(tx, &agent, floor).await?;
-                    query = query.filter(message::Column::Seq.is_in(mentioned));
-                }
-                query.limit(u64::from(limit)).all(tx).await?
+                // An explicit channel read returns that channel's history.
+                // The inbox cursor only floors the default read.
+                let floor = if selector.is_some() {
+                    since
+                } else {
+                    since.or(cursor)
+                };
+                visible_inbox(
+                    tx,
+                    &agent,
+                    floor,
+                    &view,
+                    topic.as_ref().map(Topic::as_str),
+                    mentions_only,
+                )
+                .await?
+                .into_iter()
+                .take(usize::from(limit))
+                .collect::<Vec<_>>()
             } else {
                 let wanted: Vec<i64> = seqs.iter().map(|seq| seq.get()).collect();
-                let rows = inbox(&agent, None)
-                    .filter(message::Column::Seq.is_in(wanted))
-                    .all(tx)
-                    .await?;
+                let rows = visible_inbox(tx, &agent, None, &view, None, false)
+                    .await?
+                    .into_iter()
+                    .filter(|row| wanted.contains(&row.seq))
+                    .collect::<Vec<_>>();
+                let mentioned = if mentions_only {
+                    mention_seqs(tx, &agent, None).await?
+                } else {
+                    Vec::new()
+                };
                 seqs.iter()
                     .filter_map(|seq| rows.iter().find(|row| row.seq == seq.get()).cloned())
                     .filter(|row| {
                         !mentions_only
-                            || mention_targets(&row.body)
-                                .iter()
-                                .any(|token| token == "all" || token == agent.as_str())
+                            || mentioned.contains(&row.seq)
+                            || row.recipient.as_deref() == Some(agent.as_str())
                     })
                     .take(usize::from(limit))
                     .collect()
@@ -475,7 +601,7 @@ async fn dispatch(
             if let Some(seen) = messages.iter().map(|message| message.seq.get()).max() {
                 update.last_read_seq = Set(Some(seen));
             }
-            let mentioned = mentioned_since(tx, &agent, cursor).await?;
+            let mentioned = mentioned_since(tx, &agent, cursor, &view).await?;
             if mentioned && AgentState::parse(update.state.as_ref())? == AgentState::Stopped {
                 update.state = Set(AgentState::Active.as_str().to_owned());
             }
@@ -658,6 +784,13 @@ async fn dispatch(
                 claims: decode_claims(expired)?,
             }
         }
+        BoardCommand::Channel {
+            agent,
+            op,
+            channel,
+            topic,
+            member,
+        } => apply_channel(tx, &row, agent, op, channel, topic, member, now).await?,
         BoardCommand::Join { .. }
         | BoardCommand::SetState { .. }
         | BoardCommand::SetTitle { .. }
@@ -680,17 +813,17 @@ async fn mentioned_since(
     tx: &DatabaseTransaction,
     id: &AgentId,
     cursor: Option<Seq>,
+    view: &ChannelView,
 ) -> Result<bool, StoreError> {
     let seqs = mention_seqs(tx, id, cursor).await?;
     if seqs.is_empty() {
         return Ok(false);
     }
     // A direct message to someone else can name this agent; it is not visible here.
-    Ok(inbox(id, cursor)
-        .filter(message::Column::Seq.is_in(seqs))
-        .one(tx)
+    Ok(visible_inbox(tx, id, cursor, view, None, false)
         .await?
-        .is_some())
+        .into_iter()
+        .any(|row| seqs.contains(&row.seq)))
 }
 
 async fn mention_seqs(
@@ -720,6 +853,276 @@ fn inbox(id: &AgentId, cursor: Option<Seq>) -> sea_orm::Select<message::Entity> 
         .order_by_asc(message::Column::Seq)
 }
 
+/// What a read is allowed to return. Default view follows subscriptions.
+/// An explicit channel, or `*`, is that history without the subscription gate.
+struct ChannelView {
+    selector: Option<String>,
+    role: String,
+    reader: String,
+    subscriptions: Vec<(String, i64)>,
+    mentioned: Vec<i64>,
+}
+
+impl ChannelView {
+    async fn load(
+        tx: &DatabaseTransaction,
+        row: &agent::Model,
+        selector: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        let subscriptions = channel_member::Entity::find()
+            .filter(channel_member::Column::AgentId.eq(row.id.as_str()))
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|member| (member.channel, member.subscribed_seq))
+            .collect();
+        let mentioned = mention::Entity::find()
+            .select_only()
+            .column(mention::Column::Seq)
+            .filter(mention::Column::Mentioned.eq(row.id.as_str()))
+            .into_tuple::<i64>()
+            .all(tx)
+            .await?;
+        Ok(Self {
+            selector: selector.map(str::to_owned),
+            role: row.role.clone(),
+            reader: row.id.clone(),
+            subscriptions,
+            mentioned,
+        })
+    }
+
+    fn allows(&self, row: &message::Model) -> bool {
+        match self.selector.as_deref() {
+            Some(ALL_CHANNELS) => true,
+            Some(name) => row.channel == name,
+            None => {
+                let subscribed = self
+                    .subscriptions
+                    .iter()
+                    .find(|(channel, _)| channel == &row.channel)
+                    .map(|(_, seq)| *seq);
+                default_channel_visible(ChannelSight {
+                    reader: &self.reader,
+                    role: &self.role,
+                    sender: &row.sender,
+                    recipient: row.recipient.as_deref(),
+                    channel: &row.channel,
+                    seq: row.seq,
+                    subscribed_seq: subscribed,
+                    mentioned: self.mentioned.contains(&row.seq),
+                })
+            }
+        }
+    }
+}
+
+async fn visible_inbox(
+    tx: &DatabaseTransaction,
+    id: &AgentId,
+    cursor: Option<Seq>,
+    view: &ChannelView,
+    topic: Option<&str>,
+    mentions_only: bool,
+) -> Result<Vec<message::Model>, StoreError> {
+    let mut query = inbox(id, cursor);
+    if let Some(topic) = topic {
+        query = query.filter(message::Column::Topic.eq(topic));
+    }
+    let mentioned = if mentions_only {
+        mention_seqs(tx, id, cursor).await?
+    } else {
+        Vec::new()
+    };
+    Ok(query
+        .all(tx)
+        .await?
+        .into_iter()
+        .filter(|row| view.allows(row))
+        .filter(|row| {
+            !mentions_only
+                || mentioned.contains(&row.seq)
+                || row.recipient.as_deref() == Some(id.as_str())
+        })
+        .collect())
+}
+
+async fn require_post_channel(tx: &DatabaseTransaction, channel: &str) -> Result<(), StoreError> {
+    if channel == MAIN_CHANNEL {
+        return Ok(());
+    }
+    let row = channel::Entity::find_by_id(channel)
+        .one(tx)
+        .await?
+        .ok_or(BoardError::Invalid("channel"))?;
+    if row.archived {
+        return Err(BoardError::Invalid("channel").into());
+    }
+    Ok(())
+}
+
+async fn require_read_channel(
+    tx: &DatabaseTransaction,
+    selector: Option<&str>,
+) -> Result<(), StoreError> {
+    let Some(name) = selector else {
+        return Ok(());
+    };
+    if name == ALL_CHANNELS || name == MAIN_CHANNEL {
+        return Ok(());
+    }
+    // History stays readable after archive. An unknown name is not a channel.
+    channel::Entity::find_by_id(name)
+        .one(tx)
+        .await?
+        .ok_or(BoardError::Invalid("channel"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_channel(
+    tx: &DatabaseTransaction,
+    actor: &agent::Model,
+    agent: AgentId,
+    op: ChannelOp,
+    channel: Option<String>,
+    topic: Option<String>,
+    member: Option<AgentId>,
+    now: i64,
+) -> Result<BoardReply, StoreError> {
+    match op {
+        ChannelOp::List => Ok(BoardReply::Channels {
+            channels: list_channels(tx).await?,
+        }),
+        ChannelOp::Create => {
+            let name = channel.ok_or(BoardError::Invalid("channel"))?;
+            if channel::Entity::find_by_id(&name).one(tx).await?.is_some() {
+                return Err(BoardError::Invalid("channel").into());
+            }
+            channel::Entity::insert(channel::ActiveModel {
+                name: Set(name.clone()),
+                topic: Set(topic.unwrap_or_default()),
+                created_by: Set(agent.to_string()),
+                created_at: Set(now),
+                archived: Set(false),
+            })
+            .exec(tx)
+            .await?;
+            subscribe_member(tx, &name, &agent).await?;
+            Ok(BoardReply::ChannelSaved {
+                op,
+                channel: Some(name),
+            })
+        }
+        ChannelOp::Archive => {
+            let name = channel.ok_or(BoardError::Invalid("channel"))?;
+            let row = live_channel(tx, &name).await?;
+            let mut update: channel::ActiveModel = row.into();
+            update.archived = Set(true);
+            update.update(tx).await?;
+            Ok(BoardReply::ChannelSaved {
+                op,
+                channel: Some(name),
+            })
+        }
+        ChannelOp::Subscribe | ChannelOp::Unsubscribe => {
+            let name = channel.ok_or(BoardError::Invalid("channel"))?;
+            live_channel(tx, &name).await?;
+            let target = member.unwrap_or_else(|| agent.clone());
+            authorize_channel_move(tx, actor, &target).await?;
+            if op == ChannelOp::Subscribe {
+                subscribe_member(tx, &name, &target).await?;
+            } else {
+                channel_member::Entity::delete_many()
+                    .filter(channel_member::Column::Channel.eq(name.as_str()))
+                    .filter(channel_member::Column::AgentId.eq(target.as_str()))
+                    .exec(tx)
+                    .await?;
+            }
+            Ok(BoardReply::ChannelSaved {
+                op,
+                channel: Some(name),
+            })
+        }
+    }
+}
+
+async fn live_channel(tx: &DatabaseTransaction, name: &str) -> Result<channel::Model, StoreError> {
+    let row = channel::Entity::find_by_id(name)
+        .one(tx)
+        .await?
+        .ok_or(BoardError::Invalid("channel"))?;
+    if row.archived {
+        return Err(BoardError::Invalid("channel").into());
+    }
+    Ok(row)
+}
+
+async fn subscribe_member(
+    tx: &DatabaseTransaction,
+    channel: &str,
+    agent: &AgentId,
+) -> Result<(), StoreError> {
+    registered(tx, agent).await?;
+    let head = board_head(tx).await?.map_or(0, Seq::get);
+    channel_member::Entity::insert(channel_member::ActiveModel {
+        channel: Set(channel.to_owned()),
+        agent_id: Set(agent.to_string()),
+        subscribed_seq: Set(head),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            channel_member::Column::Channel,
+            channel_member::Column::AgentId,
+        ])
+        .update_column(channel_member::Column::SubscribedSeq)
+        .to_owned(),
+    )
+    .exec(tx)
+    .await?;
+    Ok(())
+}
+
+/// A worker may move itself or a helper it spawned. Anyone else needs the
+/// coordinator, recorded as a caller whose role is `coordinator`.
+async fn authorize_channel_move(
+    tx: &DatabaseTransaction,
+    actor: &agent::Model,
+    target: &AgentId,
+) -> Result<(), StoreError> {
+    let row = registered(tx, target).await?;
+    if actor.id == target.as_str() || row.spawned_by.as_deref() == Some(actor.id.as_str()) {
+        return Ok(());
+    }
+    if actor.role == "coordinator" {
+        return Ok(());
+    }
+    Err(BoardError::NotAuthorized.into())
+}
+
+async fn list_channels(tx: &DatabaseTransaction) -> Result<Vec<ChannelInfo>, StoreError> {
+    let rows = channel::Entity::find()
+        .order_by_asc(channel::Column::CreatedAt)
+        .order_by_asc(channel::Column::Name)
+        .all(tx)
+        .await?;
+    let mut channels = Vec::with_capacity(rows.len());
+    for row in rows {
+        let subscribers = channel_member::Entity::find()
+            .filter(channel_member::Column::Channel.eq(row.name.as_str()))
+            .count(tx)
+            .await?;
+        channels.push(ChannelInfo {
+            name: row.name,
+            topic: row.topic,
+            created_by: row.created_by,
+            subscribers,
+            archived: row.archived,
+        });
+    }
+    Ok(channels)
+}
+
 async fn post(
     tx: &DatabaseTransaction,
     candidate: message::ActiveModel,
@@ -738,6 +1141,7 @@ async fn post(
                 || old.recipient != *candidate.recipient.as_ref()
                 || old.kind_json != *candidate.kind_json.as_ref()
                 || old.body != *candidate.body.as_ref()
+                || old.channel != *candidate.channel.as_ref()
             {
                 return Err(BoardError::DedupeConflict.into());
             }
@@ -752,12 +1156,15 @@ async fn post(
         registered(tx, &AgentId::parse(recipient)?).await?;
     }
     if let MessageKind::Reply { to } = kind {
-        inbox(from, None)
+        let original = inbox(from, None)
             .filter(message::Column::Seq.eq(to.get()))
             .filter(message::Column::Topic.eq(candidate.topic.as_ref()))
             .one(tx)
             .await?
             .ok_or(BoardError::InvalidReply)?;
+        if original.channel != *candidate.channel.as_ref() {
+            return Err(BoardError::InvalidReply.into());
+        }
     }
     let body = candidate.body.as_ref().clone();
     let result = message::Entity::insert(candidate).exec(tx).await?;
@@ -883,7 +1290,8 @@ async fn record_mentions(
     body: &str,
 ) -> Result<(), StoreError> {
     let tokens = mention_targets(body);
-    if tokens.is_empty() {
+    let addressed = channel_mentions(body);
+    if tokens.is_empty() && addressed.is_empty() {
         return Ok(());
     }
     let roster: Vec<String> = agent::Entity::find()
@@ -906,6 +1314,41 @@ async fn record_mentions(
             && !mentioned.iter().any(|seen: &String| seen == &token)
         {
             mentioned.push(token);
+        }
+    }
+    if !addressed.is_empty() {
+        let mut active = Vec::new();
+        for name in &addressed {
+            if name == MAIN_CHANNEL {
+                continue;
+            }
+            if channel::Entity::find_by_id(name)
+                .one(tx)
+                .await?
+                .is_some_and(|row| !row.archived)
+            {
+                active.push(name.clone());
+            }
+        }
+        if !active.is_empty() {
+            let memberships = channel_member::Entity::find().all(tx).await?;
+            for row in agent::Entity::find().all(tx).await? {
+                if row.id == from.as_str() {
+                    continue;
+                }
+                let subscribed: Vec<String> = memberships
+                    .iter()
+                    .filter(|member| member.agent_id == row.id)
+                    .map(|member| member.channel.clone())
+                    .collect();
+                let sees_all = sees_every_channel(&row.role, &row.id);
+                if channel_mention_calls(body, &subscribed, sees_all, |name| {
+                    active.iter().any(|live| live == name)
+                }) && !mentioned.iter().any(|seen| seen == &row.id)
+                {
+                    mentioned.push(row.id);
+                }
+            }
         }
     }
     if mentioned.is_empty() {
@@ -1457,5 +1900,39 @@ fn decode_message(row: message::Model) -> Result<BoardMessage, StoreError> {
             .map_err(|_private_error| BoardError::Invalid("stored message kind"))?,
         body: row.body,
         created_at: row.created_at,
+        channel: if row.channel.is_empty() {
+            MAIN_CHANNEL.to_owned()
+        } else {
+            row.channel
+        },
     })
+}
+
+#[cfg(test)]
+mod schema_compat_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_applied_migration_is_newer_than_binary() {
+        let future = "m29991231_000001_future_feature".to_owned();
+        let mut applied = migration::known_migrations();
+        applied.push(future.clone());
+        let err = check_schema_compatibility(applied).expect_err("newer schema");
+        assert!(matches!(
+            &err,
+            StoreError::SchemaNewerThanBinary { unknown } if unknown == &vec![future.clone()]
+        ));
+        let message = err.to_string();
+        assert!(message.contains("database schema is newer than this binary"));
+        assert!(message.contains(&future));
+        assert!(message.contains("rebuild from current main"));
+        assert!(!message.contains("migration file is missing"));
+    }
+
+    #[test]
+    fn known_applied_migrations_are_compatible() {
+        check_schema_compatibility(migration::known_migrations()).expect("compatible");
+        check_schema_compatibility(migration::known_migrations().into_iter().take(2))
+            .expect("older schema still opens");
+    }
 }

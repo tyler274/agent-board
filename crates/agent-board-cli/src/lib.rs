@@ -10,8 +10,9 @@ pub mod runtime;
 pub mod wait;
 
 use agent_board::{
-    AgentId, AgentState, ArtifactKind, BoardCommand, GroupId, GroupStatus, MemberAuthority,
-    MessageKind, ResourceKey, Seq, TaskId, TaskPriority, TaskStatus, Topic, WorkspaceMode,
+    AgentId, AgentState, ArtifactKind, BoardCommand, ChannelOp, GroupId, GroupStatus,
+    MemberAuthority, MessageKind, ResourceKey, Seq, TaskId, TaskPriority, TaskStatus, Topic,
+    WorkspaceMode,
 };
 pub use runtime::{HarnessKind, SpawnRequest};
 pub use wait::{WaitFilter, WaitRequest};
@@ -30,7 +31,7 @@ pub enum CliError {
     Store(#[from] agent_board::StoreError),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Help,
     Setup,
@@ -48,13 +49,16 @@ pub enum Action {
         db_path: Option<PathBuf>,
         request: WaitRequest,
     },
-    /// Print the spawn plan. Does not launch a harness.
+    /// Print the spawn plan. `run` starts `claude` or `codex` when true.
     Spawn {
         request: SpawnRequest,
+        run: bool,
     },
-    /// Serve the twelve board tools over stdio MCP.
+    /// Serve the nineteen board tools over stdio MCP.
+    /// `db_path` is set only when `--board-db` was passed. The binary also
+    /// accepts `HUNT_BOARD_DB`.
     Mcp {
-        db_path: PathBuf,
+        db_path: Option<PathBuf>,
     },
     /// Remove a supervisor worktree after the dirty and merged checks.
     KillWorktree {
@@ -63,6 +67,18 @@ pub enum Action {
         branch: String,
         base: String,
         force: bool,
+    },
+    /// Repeat the stall check and nudge quiet owners. `--once` runs one tick.
+    MonitorWatch {
+        db_path: Option<PathBuf>,
+        silence_secs: u32,
+        mention_secs: u32,
+        interval_secs: u64,
+        once: bool,
+    },
+    /// Print the narrator `view.json` subset. Does not write the board.
+    NarratorView {
+        db_path: Option<PathBuf>,
     },
 }
 
@@ -108,6 +124,9 @@ pub fn parse(args: &[String]) -> Result<Action, CliError> {
         }
         return Ok(Action::Doctor);
     }
+    if action == "monitor" {
+        return parse_monitor(args);
+    }
     let mut flags = BTreeMap::new();
     let mut resources = Vec::new();
     for pair in args.chunks(2) {
@@ -127,11 +146,8 @@ pub fn parse(args: &[String]) -> Result<Action, CliError> {
     }
     let db_path = flags.remove("--board-db").map(PathBuf::from);
     if action == "mcp" {
-        let Some(path) = db_path else {
-            return Err(CliError::InvalidArgs("mcp requires --board-db PATH".into()));
-        };
         reject_unknown("mcp", &flags)?;
-        return Ok(Action::Mcp { db_path: path });
+        return Ok(Action::Mcp { db_path });
     }
     if action == "wait" {
         return parse_wait(db_path, &mut flags);
@@ -150,6 +166,9 @@ pub fn parse(args: &[String]) -> Result<Action, CliError> {
     }
     if action == "overview" {
         return parse_overview(db_path, &mut flags);
+    }
+    if action == "channel" {
+        return parse_channel(db_path, &mut flags);
     }
     let mut required = |flag: &str| {
         flags
@@ -195,18 +214,6 @@ pub fn parse(args: &[String]) -> Result<Action, CliError> {
             target: AgentId::parse(required("--target")?)?,
         },
         "roster" => BoardCommand::Status,
-        "monitor" => BoardCommand::CheckStall {
-            silence_secs: flags
-                .remove("--silence-secs")
-                .unwrap_or("300")
-                .parse()
-                .map_err(|e| CliError::InvalidArgs(format!("invalid --silence-secs: {e}")))?,
-            mention_secs: flags
-                .remove("--mention-secs")
-                .unwrap_or("300")
-                .parse()
-                .map_err(|e| CliError::InvalidArgs(format!("invalid --mention-secs: {e}")))?,
-        },
         "brief" => BoardCommand::Brief {
             agent: AgentId::parse(required("--agent")?)?,
             worker: AgentId::parse(required("--worker")?)?,
@@ -229,6 +236,7 @@ pub fn parse(args: &[String]) -> Result<Action, CliError> {
                 }
             },
             dedupe_key: flags.remove("--dedupe-key").map(str::to_owned),
+            channel: flags.remove("--channel").map(str::to_owned),
         },
         "read" => BoardCommand::Read {
             agent: AgentId::parse(required("--agent")?)?,
@@ -248,6 +256,7 @@ pub fn parse(args: &[String]) -> Result<Action, CliError> {
             mentions_only: flags
                 .remove("--mentions-only")
                 .is_some_and(|v| v != "false"),
+            channel: flags.remove("--channel").map(str::to_owned),
         },
         "claim" => BoardCommand::Claim {
             agent: AgentId::parse(required("--agent")?)?,
@@ -304,6 +313,31 @@ fn take<'a>(
     flags
         .remove(flag)
         .ok_or_else(|| CliError::InvalidArgs(format!("board {action} requires {flag}")))
+}
+
+fn parse_channel<'a>(
+    db_path: Option<PathBuf>,
+    flags: &mut BTreeMap<&'a str, &'a str>,
+) -> Result<Action, CliError> {
+    let agent = AgentId::parse(take(flags, "channel", "--agent")?)?;
+    let op = ChannelOp::parse(take(flags, "channel", "--op")?)?;
+    let command = BoardCommand::Channel {
+        agent,
+        op,
+        channel: flags.remove("--channel").map(str::to_owned),
+        topic: flags.remove("--topic").map(str::to_owned),
+        member: flags.remove("--member").map(AgentId::parse).transpose()?,
+    };
+    if let Some(flag) = flags.keys().next() {
+        return Err(CliError::InvalidArgs(format!(
+            "unknown flag for board channel: {flag}"
+        )));
+    }
+    command.validate()?;
+    Ok(Action::Board {
+        db_path,
+        command: Box::new(command),
+    })
 }
 
 fn parse_seqs(raw: &str) -> Result<Vec<Seq>, CliError> {
@@ -538,9 +572,13 @@ fn parse_overview<'a>(
             group: flags.remove("--group").map(GroupId::parse).transpose()?,
         },
         "show" => BoardCommand::Overview,
+        "view" => {
+            reject_unknown("overview", flags)?;
+            return Ok(Action::NarratorView { db_path });
+        }
         other => {
             return Err(CliError::InvalidArgs(format!(
-                "unknown overview op {other}; expected set-goal, upsert-group, add-artifact, or show"
+                "unknown overview op {other}; expected set-goal, upsert-group, add-artifact, show, or view"
             )));
         }
     };
@@ -571,8 +609,135 @@ fn parse_spawn<'a>(flags: &mut BTreeMap<&'a str, &'a str>) -> Result<Action, Cli
         inherit_path: flags.remove("--inherit-path").map(PathBuf::from),
         base: flags.remove("--base").map(str::to_owned),
     };
+    let run = flags
+        .remove("--run")
+        .map(|raw| match raw {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(CliError::InvalidArgs(format!(
+                "invalid --run {raw}; expected true or false"
+            ))),
+        })
+        .transpose()?
+        .unwrap_or(false);
     reject_unknown("spawn", flags)?;
-    Ok(Action::Spawn { request })
+    Ok(Action::Spawn { request, run })
+}
+
+/// `monitor` accepts bare `--watch` and `--once`, so it cannot use `chunks(2)`.
+fn parse_monitor(args: &[String]) -> Result<Action, CliError> {
+    let mut db_path = None;
+    let mut silence_secs = None;
+    let mut mention_secs = None;
+    let mut interval_secs = None;
+    let mut watch = false;
+    let mut once = false;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if matches!(flag, "-h" | "--help") {
+            return Ok(Action::Help);
+        }
+        match flag {
+            "--watch" => {
+                if watch {
+                    return Err(CliError::InvalidArgs("duplicate flag --watch".into()));
+                }
+                watch = true;
+                index += 1;
+            }
+            "--once" => {
+                if once {
+                    return Err(CliError::InvalidArgs("duplicate flag --once".into()));
+                }
+                once = true;
+                index += 1;
+            }
+            "--board-db" | "--silence-secs" | "--mention-secs" | "--interval-secs" => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| CliError::InvalidArgs(format!("missing value for {flag}")))?;
+                match flag {
+                    "--board-db" => {
+                        if db_path.is_some() {
+                            return Err(CliError::InvalidArgs("duplicate flag --board-db".into()));
+                        }
+                        db_path = Some(PathBuf::from(value));
+                    }
+                    "--silence-secs" => {
+                        if silence_secs.is_some() {
+                            return Err(CliError::InvalidArgs(
+                                "duplicate flag --silence-secs".into(),
+                            ));
+                        }
+                        silence_secs = Some(value.parse().map_err(|e| {
+                            CliError::InvalidArgs(format!("invalid --silence-secs: {e}"))
+                        })?);
+                    }
+                    "--mention-secs" => {
+                        if mention_secs.is_some() {
+                            return Err(CliError::InvalidArgs(
+                                "duplicate flag --mention-secs".into(),
+                            ));
+                        }
+                        mention_secs = Some(value.parse().map_err(|e| {
+                            CliError::InvalidArgs(format!("invalid --mention-secs: {e}"))
+                        })?);
+                    }
+                    "--interval-secs" => {
+                        if interval_secs.is_some() {
+                            return Err(CliError::InvalidArgs(
+                                "duplicate flag --interval-secs".into(),
+                            ));
+                        }
+                        interval_secs = Some(value.parse().map_err(|e| {
+                            CliError::InvalidArgs(format!("invalid --interval-secs: {e}"))
+                        })?);
+                    }
+                    _ => unreachable!("flag matched the value arm"),
+                }
+                index += 2;
+            }
+            other => {
+                return Err(CliError::InvalidArgs(format!(
+                    "unknown flag for board monitor: {other}"
+                )));
+            }
+        }
+    }
+    let silence_secs = silence_secs.unwrap_or(300);
+    let mention_secs = mention_secs.unwrap_or(300);
+    if !watch {
+        if once {
+            return Err(CliError::InvalidArgs("--once requires --watch".into()));
+        }
+        if interval_secs.is_some() {
+            return Err(CliError::InvalidArgs(
+                "--interval-secs requires --watch".into(),
+            ));
+        }
+        return Ok(Action::Board {
+            db_path,
+            command: Box::new(BoardCommand::CheckStall {
+                silence_secs,
+                mention_secs,
+            }),
+        });
+    }
+    let interval_secs = interval_secs.unwrap_or(180);
+    if interval_secs == 0 {
+        return Err(CliError::InvalidArgs(
+            "invalid --interval-secs: must be at least 1".into(),
+        ));
+    }
+    Ok(Action::MonitorWatch {
+        db_path,
+        silence_secs,
+        mention_secs,
+        interval_secs,
+        once,
+    })
 }
 
 fn parse_worktree<'a>(flags: &mut BTreeMap<&'a str, &'a str>) -> Result<Action, CliError> {
@@ -590,4 +755,75 @@ fn parse_worktree<'a>(flags: &mut BTreeMap<&'a str, &'a str>) -> Result<Action, 
     };
     reject_unknown("worktree", flags)?;
     Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn monitor_watch_defaults_to_the_sourced_interval() {
+        let action = parse(&args(&["monitor", "--watch"])).unwrap();
+        assert_eq!(
+            action,
+            Action::MonitorWatch {
+                db_path: None,
+                silence_secs: 300,
+                mention_secs: 300,
+                interval_secs: 180,
+                once: false,
+            }
+        );
+        let action = parse(&args(&[
+            "monitor",
+            "--watch",
+            "--interval-secs",
+            "45",
+            "--once",
+            "--silence-secs",
+            "12",
+            "--mention-secs",
+            "15",
+        ]))
+        .unwrap();
+        assert_eq!(
+            action,
+            Action::MonitorWatch {
+                db_path: None,
+                silence_secs: 12,
+                mention_secs: 15,
+                interval_secs: 45,
+                once: true,
+            }
+        );
+    }
+
+    #[test]
+    fn monitor_without_watch_stays_a_single_stall_check() {
+        let action = parse(&args(&["monitor", "--silence-secs", "1"])).unwrap();
+        assert_eq!(
+            action,
+            Action::Board {
+                db_path: None,
+                command: Box::new(BoardCommand::CheckStall {
+                    silence_secs: 1,
+                    mention_secs: 300,
+                }),
+            }
+        );
+        assert!(parse(&args(&["monitor", "--once"])).is_err());
+        assert!(parse(&args(&["monitor", "--interval-secs", "180"])).is_err());
+        assert!(parse(&args(&["monitor", "--watch", "--interval-secs", "0"])).is_err());
+    }
+
+    #[test]
+    fn overview_view_prints_the_narrator_subset() {
+        let action = parse(&args(&["overview", "--op", "view"])).unwrap();
+        assert_eq!(action, Action::NarratorView { db_path: None });
+        assert!(parse(&args(&["overview", "--op", "view", "--goal", "x"])).is_err());
+    }
 }
