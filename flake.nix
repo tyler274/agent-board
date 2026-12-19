@@ -1,5 +1,5 @@
 {
-  description = "agent-board — pinned Rust, wasm32, and Python devShell";
+  description = "agent-board — pinned Rust, wasm32, Python, and Node.js devShell";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -39,6 +39,7 @@
               lld
               cargo-deny
               python3
+              nodejs_22
               lychee
               act
               git

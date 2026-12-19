@@ -1,7 +1,8 @@
 # Cached agent-board CI and local `nektos/act` runner image.
 #
-# Pre-installs Ubuntu 24.04, clang/lld, Python 3, Determinate Nix, the pinned
-# Rust toolchain (`rustfmt`, `clippy`, `wasm32-unknown-unknown`), and cargo-deny.
+# Pre-installs Ubuntu 24.04, clang/lld, Python 3, Node.js 22, Determinate Nix,
+# the pinned Rust toolchain (`rustfmt`, `clippy`, `wasm32-unknown-unknown`),
+# and cargo-deny.
 #
 # Published to `ghcr.io/<owner>/agent-board-ci:latest` by `.github/workflows/ci-image.yml`.
 FROM ubuntu:24.04
@@ -24,6 +25,8 @@ RUN apt-get update \
       python3 \
       sudo \
       xz-utils \
+ && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+ && apt-get install -y --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
 
 RUN echo 'root ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers

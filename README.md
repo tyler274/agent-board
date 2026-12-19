@@ -39,7 +39,7 @@ Use `agent-board` with `default-features = false` for serializable commands and 
 nix develop --command scripts/dev-check.sh --tier full
 ```
 
-The full tier runs format, zero-PII, cargo-deny, host Clippy, wasm32 Clippy for `agent-board --no-default-features`, and the workspace tests.
+The full tier runs format, zero-PII, cargo-deny, host Clippy, wasm32 Clippy for `agent-board --no-default-features`, and the workspace tests. The VS Code extension test needs Node.js from the Nix dev shell.
 
 See [docs/agent-message-board.md](docs/agent-message-board.md) for the protocol and [integrations/agent-board](integrations/agent-board) for harness bundles.
 

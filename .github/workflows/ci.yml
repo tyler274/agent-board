@@ -213,6 +213,12 @@ jobs:
           shared-key: "test"
           cache-on-failure: true
 
+      - name: Set up Node.js 22 (GitHub runner)
+        if: env.ACT == ''
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
       - name: Run workspace tests
         run: cargo test --workspace
 
@@ -270,6 +276,7 @@ jobs:
           nix develop --command rustc --version
           nix develop --command cargo deny --version
           nix develop --command python3 --version
+          nix develop --command node --version
 
   result:
     name: CI result

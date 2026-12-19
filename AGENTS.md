@@ -24,4 +24,6 @@ nix develop --command scripts/dev-check.sh --tier full
 nix develop --command cargo deny --all-features check advisories bans licenses sources
 ```
 
+The Nix dev shell provides the pinned Rust toolchain, `wasm32-unknown-unknown`, `cargo-deny`, `python3`, and Node.js 22. The VS Code extension test runs `node integrations/agent-board/vscode-extension/extension.test.js`.
+
 CI is the path-aware DAG in `.github/workflows/ci.yml`. The release workflow packages crates, builds binaries, and attaches SHA-256 checksums. It does not publish to crates.io.
