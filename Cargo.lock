@@ -21,9 +21,12 @@ name = "agent-board-cli"
 version = "0.2.0"
 dependencies = [
  "agent-board",
+ "sea-orm",
+ "sea-orm-migration",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
