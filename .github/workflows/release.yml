@@ -36,9 +36,9 @@ jobs:
 
       - name: Package crates without publishing
         run: |
-          cargo package -p agent-board-sqlite --locked
-          cargo package -p agent-board --locked
-          cargo package -p agent-board-cli --locked
+          # Package the workspace together so unpublished path dependencies
+          # resolve from the local tarballs instead of crates.io.
+          cargo package --workspace --locked
           echo "Packaged crates. This workflow does not publish to crates.io."
 
   binaries:
@@ -70,14 +70,21 @@ jobs:
       - name: Build agent-board
         run: cargo build -p agent-board-cli --release --locked --target ${{ matrix.target }}
 
-      - name: Stage binary artifact
+      - name: Stage binary artifact and checksum
         shell: bash
         run: |
           mkdir -p dist
           if [ -f "target/${{ matrix.target }}/release/agent-board.exe" ]; then
             cp "target/${{ matrix.target }}/release/agent-board.exe" dist/
+            bin="agent-board.exe"
           else
             cp "target/${{ matrix.target }}/release/agent-board" dist/
+            bin="agent-board"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$bin" > "${bin}.sha256")
+          else
+            (cd dist && shasum -a 256 "$bin" > "${bin}.sha256")
           fi
 
       - name: Upload binary artifact
@@ -86,3 +93,25 @@ jobs:
           name: agent-board-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release assets
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [package, binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release with binaries and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --generate-notes
+          echo "Created GitHub Release. This workflow does not publish to crates.io."

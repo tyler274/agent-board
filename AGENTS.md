@@ -24,4 +24,4 @@ nix develop --command scripts/dev-check.sh --tier full
 nix develop --command cargo deny --all-features check advisories bans licenses sources
 ```
 
-CI is the path-aware DAG in `.github/workflows/ci.yml`. The release workflow packages crates and builds binaries. It does not publish to crates.io.
+CI is the path-aware DAG in `.github/workflows/ci.yml`. The release workflow packages crates, builds binaries, and attaches SHA-256 checksums. It does not publish to crates.io.
