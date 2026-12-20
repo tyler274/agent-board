@@ -4,9 +4,7 @@
 
 use std::path::Path;
 
-use super::{
-    has_marker, registration_lacks_board, server_entry, toml_table, yaml_block, Kind, Registration,
-};
+use super::{has_marker, server_entry, toml_table, yaml_block, Kind, Registration};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
@@ -72,8 +70,16 @@ fn plan_json(display: &str, table: &str, current: Option<&str>, board_db: &Path)
         return Plan::Unchanged;
     }
     if let Some(existing) = section.get(key) {
-        let rendered = existing.to_string();
-        if !registration_lacks_board(&rendered) {
+        let legacy = match table {
+            "mcp" => {
+                serde_json::json!({"type":"local", "command":["agent-board", "mcp"], "enabled":true})
+            }
+            "servers" => {
+                serde_json::json!({"type":"stdio", "command":"agent-board", "args":["mcp"]})
+            }
+            _ => serde_json::json!({"command":"agent-board", "args":["mcp"]}),
+        };
+        if existing != &legacy {
             return Plan::Invalid {
                 path_display: display.to_owned(),
                 reason: format!("existing `{key}` entry differs; left untouched"),
@@ -101,7 +107,7 @@ fn plan_toml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
             next: table,
         };
     };
-    if toml_has_table(text, board_db) {
+    if text.contains(&table) {
         return Plan::Unchanged;
     }
     if !toml_well_formed(text) {
@@ -110,11 +116,18 @@ fn plan_toml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
             reason: "existing file is not valid TOML".into(),
         };
     }
-    if text.contains("[mcp_servers.agent_board]") {
-        if registration_lacks_board(text) {
+    if text.contains("agent_board") {
+        const LEGACY: &str =
+            "[mcp_servers.agent_board]\ncommand = \"agent-board\"\nargs = [\"mcp\"]\n";
+        if text.matches("agent_board").count() == 1
+            && text.split_once(LEGACY).is_some_and(|(before, after)| {
+                (before.is_empty() || before.ends_with('\n'))
+                    && (after.trim().is_empty() || after.trim_start().starts_with('['))
+            })
+        {
             return Plan::Write {
                 path_display: display.to_owned(),
-                next: replace_toml_table(text, &table),
+                next: text.replacen(LEGACY, &table, 1),
             };
         }
         return Plan::Invalid {
@@ -132,40 +145,6 @@ fn plan_toml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
         path_display: display.to_owned(),
         next,
     }
-}
-
-fn replace_toml_table(text: &str, table: &str) -> String {
-    let mut next = String::new();
-    let mut skipping = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            skipping = trimmed == "[mcp_servers.agent_board]"
-                || trimmed.starts_with("[mcp_servers.agent_board.");
-        }
-        if !skipping {
-            next.push_str(line);
-            next.push('\n');
-        }
-    }
-    if !next.ends_with('\n') && !next.is_empty() {
-        next.push('\n');
-    }
-    if !next.is_empty() && !next.ends_with("\n\n") {
-        next.push('\n');
-    }
-    next.push_str(table);
-    next
-}
-
-/// The registration table names the board path setup writes.
-fn toml_has_table(text: &str, board_db: &Path) -> bool {
-    let path = board_db.to_string_lossy();
-    text.contains("[mcp_servers.agent_board]")
-        && text.contains("command = \"agent-board\"")
-        && text.contains("--board-db")
-        && text.contains(path.as_ref())
-        && text.contains("HUNT_BOARD_DB")
 }
 
 /// Enough of a TOML check to refuse a clearly broken file: balanced quotes,
@@ -200,14 +179,33 @@ fn plan_yaml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
             next: block,
         };
     };
-    if yaml_has_server(text, board_db) {
-        return Plan::Unchanged;
-    }
-    if yaml_has_server_name(text) && registration_lacks_board(text) {
-        return Plan::Write {
-            path_display: display.to_owned(),
-            next: replace_yaml_server(text, &block),
-        };
+    const HEADER: &str = "mcp_servers:\n";
+    const LEGACY: &str =
+        "  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n";
+    let item = block.strip_prefix(HEADER).expect("generated YAML header");
+    if let Some((_, servers)) = text
+        .split_once(HEADER)
+        .filter(|(before, _)| before.is_empty() || before.ends_with('\n'))
+    {
+        let list: String = servers
+            .split_inclusive('\n')
+            .take_while(|line| line.starts_with(' ') || line.trim().is_empty())
+            .collect();
+        if list.starts_with(item) || list.contains(&format!("\n{item}")) {
+            return Plan::Unchanged;
+        }
+        if text.matches("name: agent_board").count() == 1
+            && yaml_well_formed(text)
+            && list.split_once(LEGACY).is_some_and(|(prefix, rest)| {
+                (prefix.is_empty() || prefix.ends_with('\n'))
+                    && (rest.trim().is_empty() || rest.starts_with("  - "))
+            })
+        {
+            return Plan::Write {
+                path_display: display.to_owned(),
+                next: text.replacen(LEGACY, item, 1),
+            };
+        }
     }
     if !yaml_well_formed(text) {
         return Plan::Invalid {
@@ -230,62 +228,6 @@ fn plan_yaml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
         path_display: display.to_owned(),
         next,
     }
-}
-
-fn yaml_has_server_name(text: &str) -> bool {
-    text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed == "name: agent_board" || trimmed == "- name: agent_board"
-    }) && text.contains("mcp_servers:")
-}
-
-fn yaml_has_server(text: &str, board_db: &Path) -> bool {
-    let path = board_db.to_string_lossy();
-    yaml_has_server_name(text)
-        && text
-            .lines()
-            .any(|line| line.trim() == "command: agent-board")
-        && text.contains("--board-db")
-        && text.contains(path.as_ref())
-        && text.contains("HUNT_BOARD_DB")
-}
-
-/// Replace only the `agent_board` list item. Other servers under `mcp_servers` stay.
-fn replace_yaml_server(text: &str, block: &str) -> String {
-    let item: Vec<&str> = block.lines().skip(1).collect();
-    let mut next = String::new();
-    let mut item_indent: Option<usize> = None;
-    let mut replaced = false;
-    for line in text.lines() {
-        let indent = line.len() - line.trim_start().len();
-        if let Some(start) = item_indent {
-            let nested = indent > start || line.trim().is_empty();
-            if nested {
-                continue;
-            }
-            item_indent = None;
-        }
-        if line.trim() == "- name: agent_board" {
-            if !replaced {
-                for item_line in &item {
-                    next.push_str(item_line);
-                    next.push('\n');
-                }
-                replaced = true;
-            }
-            item_indent = Some(indent);
-            continue;
-        }
-        next.push_str(line);
-        next.push('\n');
-    }
-    if !replaced {
-        if !next.is_empty() && !next.ends_with('\n') {
-            next.push('\n');
-        }
-        next.push_str(block);
-    }
-    next
 }
 
 fn yaml_well_formed(text: &str) -> bool {
