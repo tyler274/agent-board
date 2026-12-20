@@ -18,10 +18,16 @@ struct Server {
 
 impl Server {
     fn spawn(db: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-board"))
-            .args(["mcp", "--board-db", db.to_str().expect("utf-8 path")])
-            .env_remove("HUNT_BOARD_DB")
-            .env_remove("HOME")
+        Self::start(
+            Command::new(env!("CARGO_BIN_EXE_agent-board"))
+                .args(["mcp", "--board-db", db.to_str().expect("utf-8 path")])
+                .env_remove("HUNT_BOARD_DB")
+                .env_remove("HOME"),
+        )
+    }
+
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -501,67 +507,122 @@ fn mcp_starts_from_hunt_board_db() {
 }
 
 #[test]
-fn setup_written_cursor_config_completes_initialize() {
-    let project = tempfile::tempdir().expect("project");
-    let home = tempfile::tempdir().expect("home");
-    let setup = Command::new(env!("CARGO_BIN_EXE_agent-board"))
-        .args(["setup", "--target", "cursor", "--scope", "project", "--yes"])
-        .current_dir(project.path())
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env_remove("HUNT_BOARD_DB")
-        .output()
-        .expect("setup");
+fn cursor_and_copilot_registrations_share_one_board_without_external_tools() {
+    let project = tempfile::Builder::new()
+        .prefix("board project ")
+        .tempdir()
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_agent-board"));
+    let cli = |args: &[&str]| {
+        Command::new(binary)
+            .args(args)
+            .current_dir(project.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", binary.parent().unwrap())
+            .output()
+            .unwrap()
+    };
+    assert!(cli(&["status", "--board-db", ".agent-board/board.db"])
+        .status
+        .success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = project.path().join(".agent-board");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for file in std::fs::read_dir(dir).unwrap() {
+            std::fs::set_permissions(file.unwrap().path(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+    }
+    std::fs::create_dir(project.path().join(".cursor")).unwrap();
+    let broken = cli(&["doctor"]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&broken.stdout)
+        .contains("agent-board setup --target cursor --scope project --yes"));
     assert!(
-        setup.status.success(),
-        "{}",
-        String::from_utf8_lossy(&setup.stderr)
+        cli(&["setup", "--target", "cursor", "--target", "copilot", "--yes"])
+            .status
+            .success()
     );
-    let written = std::fs::read_to_string(project.path().join(".cursor/mcp.json")).expect("config");
-    let json: Value = serde_json::from_str(&written).expect("json");
-    let command = json["mcpServers"]["agent_board"]["command"]
-        .as_str()
-        .expect("command");
-    assert_eq!(command, "agent-board");
-    let args: Vec<&str> = json["mcpServers"]["agent_board"]["args"]
-        .as_array()
-        .expect("args")
-        .iter()
-        .map(|value| value.as_str().expect("arg"))
-        .collect();
-    assert_eq!(args[0], "mcp");
-    assert_eq!(args[1], "--board-db");
-    let board = args[2];
-    assert!(board.ends_with(".agent-board/board.db"), "{board}");
-    let env_board = json["mcpServers"]["agent_board"]["env"]["HUNT_BOARD_DB"]
-        .as_str()
-        .expect("HUNT_BOARD_DB");
-    assert_eq!(env_board, board);
+    let repaired = cli(&["doctor"]);
+    assert!(repaired.status.success(), "{repaired:?}");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-board"))
-        .args(&args)
-        .env("HUNT_BOARD_DB", env_board)
-        .env_remove("HOME")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("exec setup config");
-    let mut stdin = child.stdin.take().expect("stdin");
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    let mut line = String::new();
-    stdout.read_line(&mut line).expect("read initialize");
-    let _ = child.kill();
-    let _ = child.wait();
-    let response: Value = serde_json::from_str(&line).expect("json response");
-    assert_eq!(response["result"]["serverInfo"]["name"], "agent-board");
+    let connect = |file: &str, key: &str, agent: &str| {
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(project.path().join(file)).unwrap()).unwrap();
+        let entry = config.pointer(key).unwrap();
+        let command = entry["command"].as_str().unwrap();
+        assert_eq!(command, "agent-board");
+        let args = entry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap());
+        let db = project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".agent-board/board.db");
+        assert_eq!(entry["args"], json!(["mcp", "--board-db", db]));
+        assert_eq!(entry["env"]["HUNT_BOARD_DB"], json!(db));
+        let mut server = Server::start(
+            Command::new(command)
+                .env_clear()
+                .env("PATH", binary.parent().unwrap())
+                .envs(
+                    entry["env"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| (k, v.as_str().unwrap())),
+                )
+                .current_dir(home.path())
+                .args(args),
+        );
+        let init = server.request("initialize", json!({"protocolVersion":"2025-03-26", "capabilities":{}, "clientInfo":{"name":agent,"version":"1"}}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "agent-board");
+        writeln!(
+            server.stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .unwrap();
+        let list = server.request("tools/list", json!({}));
+        for name in ["board_join", "board_post", "board_wait", "board_read"] {
+            assert!(list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name));
+        }
+        let joined = server.call(
+            "board_join",
+            json!({"agent":agent, "harness":"shell", "role":"peer"}),
+        );
+        assert_eq!(joined["status"], "joined", "{joined}");
+        server
+    };
+    let mut a = connect(".cursor/mcp.json", "/mcpServers/agent_board", "a");
+    let mut b = connect(".vscode/mcp.json", "/servers/agent-board", "b");
+    let head = b.call("board_status", json!({}))["head"].clone();
+    let posted = a.call(
+        "board_post",
+        json!({"from":"a","to":"b","topic":"test","body":"hello @b"}),
+    );
+    assert_eq!(posted["status"], "posted");
+    let waited = b.call(
+        "board_wait",
+        json!({"agent":"b", "since":head, "timeout_secs":2}),
+    );
+    assert_eq!(waited["wake_reason"], "mention", "{waited}");
+    let read = b.call("board_read", json!({"agent":"b", "since":head}));
+    for page in [waited, read] {
+        assert_eq!(page["messages"][0]["seq"], posted["seq"], "{page}");
+        assert_eq!(page["messages"][0]["body"], "hello @b");
+    }
 }
 
 fn record_future_board_migration(path: &std::path::Path) {

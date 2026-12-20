@@ -131,8 +131,35 @@ fn setup_refuses_to_overwrite_a_different_registration() {
 }
 
 #[test]
-fn every_target_writes_valid_config_for_both_scopes() {
+fn setup_does_not_replace_custom_entries_that_look_like_old_registrations() {
     let fix = fixture();
+    for (target, file, original) in [
+        ("cursor", ".cursor/mcp.json", r#"{"mcpServers":{"agent_board":{"command":"agent-board","args":["mcp"],"env":{"KEEP":"yes"}}}}"#),
+        ("codex", ".codex/config.toml", "[mcp_servers.agent_board]\ncommand = \"agent-board\"\nargs = [\"mcp\"]\nenabled = false\n"),
+        ("hermes", ".hermes/mcp.yaml", "mcp_servers:\n  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n    enabled: false\n"),
+        ("hermes", ".hermes/mcp.yaml", "mcp_servers:\n  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n# custom board\n      - --board-db\n      - /custom.db\n"),
+    ] {
+        let path = fix.project.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, original).unwrap();
+        for _ in 0..2 {
+            let (code, stdout, stderr) = run(&fix.project, &fix.home, &["setup", "--target", target, "--yes"]);
+            assert_ok(code, &stderr);
+            assert!(stdout.contains("skipped"), "{stdout}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert!(!fix.project.join(format!("{file}.bak")).exists());
+        }
+    }
+}
+
+#[test]
+fn every_target_writes_valid_config_for_both_scopes() {
+    let mut fix = fixture();
+    #[cfg(unix)]
+    fix.project.push("project \"quoted\" \\ path");
+    #[cfg(not(unix))]
+    fix.project.push("project with spaces");
+    fs::create_dir(&fix.project).unwrap();
     for scope in ["project", "user"] {
         let (code, stdout, stderr) = run(
             &fix.project,
@@ -141,6 +168,14 @@ fn every_target_writes_valid_config_for_both_scopes() {
         );
         assert_ok(code, &stderr);
         assert!(stdout.contains("applied"), "{stdout}");
+        let (code, stdout, stderr) = run(
+            &fix.project,
+            &fix.home,
+            &["setup", "--all", "--scope", scope, "--yes"],
+        );
+        assert_ok(code, &stderr);
+        assert!(stdout.contains("applied 0 file(s)"), "{stdout}");
+        assert!(!stdout.contains("skipped"), "{stdout}");
     }
     let root_for = |scope: &str| -> &Path {
         if scope == "project" {
@@ -181,6 +216,12 @@ fn every_target_writes_valid_config_for_both_scopes() {
     }
     assert!(!fix.home.join(".vscode/mcp.json").exists());
 
+    let db = fix
+        .project
+        .canonicalize()
+        .unwrap()
+        .join(".agent-board/board.db");
+    let quoted = serde_json::to_string(&db).unwrap();
     for (scope, rel) in [
         ("project", ".codex/config.toml"),
         ("user", ".codex/config.toml"),
@@ -189,6 +230,7 @@ fn every_target_writes_valid_config_for_both_scopes() {
         assert!(text.contains("[mcp_servers.agent_board]"), "{text}");
         assert!(text.contains("command = \"agent-board\""), "{text}");
         assert!(text.contains("--board-db"), "{text}");
+        assert_eq!(text.matches(&quoted).count(), 2, "{text}");
         assert!(text.contains("HUNT_BOARD_DB"), "{text}");
     }
     for (scope, rel) in [
@@ -199,6 +241,7 @@ fn every_target_writes_valid_config_for_both_scopes() {
         assert!(text.contains("mcp_servers:"), "{text}");
         assert!(text.contains("name: agent_board"), "{text}");
         assert!(text.contains("--board-db"), "{text}");
+        assert_eq!(text.matches(&quoted).count(), 2, "{text}");
         assert!(text.contains("HUNT_BOARD_DB"), "{text}");
         assert!(!text.contains('\t'), "{text}");
     }
@@ -287,11 +330,12 @@ fn setup_upgrades_hermes_without_dropping_another_server() {
     let fix = fixture();
     let hermes = fix.project.join(".hermes/mcp.yaml");
     fs::create_dir_all(hermes.parent().unwrap()).unwrap();
-    fs::write(
-        &hermes,
-        "mcp_servers:\n  - name: other\n    command: other-mcp\n  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n",
-    )
-    .unwrap();
+    let adjacent = "# adjacent server\n  - name: other\n    command: other-mcp\n";
+    let prefix = "mcp_servers:\n  - name: first\n    command: first-mcp\n";
+    let original = format!(
+        "{prefix}  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n{adjacent}"
+    );
+    fs::write(&hermes, &original).unwrap();
     let (code, stdout, stderr) = run(
         &fix.project,
         &fix.home,
@@ -304,8 +348,19 @@ fn setup_upgrades_hermes_without_dropping_another_server() {
         "hermes yaml was not upgraded: {stdout}"
     );
     let written = fs::read_to_string(&hermes).unwrap();
-    assert!(written.contains("name: other"), "{written}");
-    assert!(written.contains("command: other-mcp"), "{written}");
+    assert!(written.starts_with(prefix), "{written}");
+    assert!(written.ends_with(adjacent), "{written}");
+    let backup = hermes.with_extension("yaml.bak");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    let (code, stdout, stderr) = run(
+        &fix.project,
+        &fix.home,
+        &["setup", "--target", "hermes", "--yes"],
+    );
+    assert_ok(code, &stderr);
+    assert!(stdout.contains("unchanged"), "{stdout}");
+    assert_eq!(fs::read_to_string(&hermes).unwrap(), written);
+    assert_eq!(fs::read_to_string(backup).unwrap(), original);
     assert!(written.contains("--board-db"), "{written}");
     assert!(written.contains("HUNT_BOARD_DB"), "{written}");
     assert_eq!(written.matches("name: agent_board").count(), 1, "{written}");
