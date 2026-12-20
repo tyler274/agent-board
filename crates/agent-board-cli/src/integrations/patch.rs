@@ -189,7 +189,7 @@ fn plan_yaml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
     {
         let list: String = servers
             .split_inclusive('\n')
-            .take_while(|line| line.starts_with(' ') || line.trim().is_empty())
+            .take_while(|line| line.starts_with([' ', '#']) || line.trim().is_empty())
             .collect();
         if list.starts_with(item) || list.contains(&format!("\n{item}")) {
             return Plan::Unchanged;
@@ -198,7 +198,10 @@ fn plan_yaml(display: &str, current: Option<&str>, board_db: &Path) -> Plan {
             && yaml_well_formed(text)
             && list.split_once(LEGACY).is_some_and(|(prefix, rest)| {
                 (prefix.is_empty() || prefix.ends_with('\n'))
-                    && (rest.trim().is_empty() || rest.starts_with("  - "))
+                    && rest
+                        .lines()
+                        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                        .is_none_or(|line| line.starts_with("  - "))
             })
         {
             return Plan::Write {
