@@ -343,26 +343,18 @@ pub fn server_entry(table: &str, board_db: &Path) -> serde_json::Value {
 
 /// Codex registration. `board_db` is an absolute path.
 pub fn toml_table(board_db: &Path) -> String {
-    let path = board_db_text(board_db);
+    let path = serde_json::Value::String(board_db_text(board_db));
     format!(
-        "[mcp_servers.agent_board]\ncommand = \"agent-board\"\nargs = [\"mcp\", \"--board-db\", \"{path}\"]\n\n[mcp_servers.agent_board.env]\nHUNT_BOARD_DB = \"{path}\"\n"
+        "[mcp_servers.agent_board]\ncommand = \"agent-board\"\nargs = [\"mcp\", \"--board-db\", {path}]\n\n[mcp_servers.agent_board.env]\nHUNT_BOARD_DB = {path}\n"
     )
 }
 
 /// Hermes registration. `board_db` is an absolute path.
 pub fn yaml_block(board_db: &Path) -> String {
-    let path = board_db_text(board_db);
+    let path = serde_json::Value::String(board_db_text(board_db));
     format!(
-        "mcp_servers:\n  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n      - --board-db\n      - \"{path}\"\n    env:\n      HUNT_BOARD_DB: \"{path}\"\n"
+        "mcp_servers:\n  - name: agent_board\n    command: agent-board\n    args:\n      - mcp\n      - --board-db\n      - {path}\n    env:\n      HUNT_BOARD_DB: {path}\n"
     )
-}
-
-/// True when an existing registration is the agent-board server but lacks the board path.
-pub fn registration_lacks_board(text: &str) -> bool {
-    text.contains("agent-board")
-        && text.contains("mcp")
-        && !text.contains("--board-db")
-        && !text.contains("HUNT_BOARD_DB")
 }
 
 const MARKER: &str = "agent-board-registration";
