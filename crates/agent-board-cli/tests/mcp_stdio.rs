@@ -264,7 +264,7 @@ fn stdio_roundtrip_covers_all_nineteen_tools_and_rejects_bad_schemas() {
 
     let claimed = server.call(
         "board_claim",
-        json!({"agent": "a", "resources": ["src/lib.rs"], "ttl_secs": 1, "note": "editing"}),
+        json!({"agent": "a", "resources": ["src/lib.rs"], "note": "editing"}),
     );
     assert_eq!(claimed["status"], "claimed");
 
@@ -276,6 +276,7 @@ fn stdio_roundtrip_covers_all_nineteen_tools_and_rejects_bad_schemas() {
 
     let status = server.call("board_status", json!({}));
     assert_eq!(status["claims"][0]["resource"], "src/lib.rs");
+    assert_eq!(status["claims"][0]["agent"], "a");
 
     let roster = server.call("board_roster", json!({}));
     let agents = roster["agents"].as_array().expect("agents");
