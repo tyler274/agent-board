@@ -40,7 +40,7 @@ agent-board kill --authority ID --target ID
 agent-board roster
 agent-board monitor [--watch] [--interval-secs N] [--once] [--silence-secs N] [--mention-secs N]
 agent-board task --op create|claim|update|list|dag ...
-agent-board overview --op set-goal|upsert-group|add-artifact|show|view|html ...
+agent-board overview --op set-goal|set-plan|upsert-group|add-artifact|show|view|html ...
 agent-board swarm --json (--watch SWARM_ID | --roster-only SWARM_ID ...) [--db PATH]
 agent-board spawn --agent ID --harness NAME --prompt TEXT [--workspace inherit|share|branch] [--run true|false]
 agent-board worktree --op kill --repo PATH --worktree PATH --branch NAME [--base REV] [--force]
@@ -279,7 +279,9 @@ fn run() -> Result<ExitCode> {
                 let path = resolve(db_path)?;
                 let store = BoardStore::open(&path)?;
                 let BoardReply::Export {
+                    agents,
                     stale_claims,
+                    messages,
                     tasks,
                     overview,
                     head,
@@ -292,14 +294,24 @@ fn run() -> Result<ExitCode> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_secs() as i64)
                     .unwrap_or(0);
-                let view = project_narrator_view(&overview, &tasks, &stale_claims, head, now);
+                let view = project_narrator_view(
+                    &overview,
+                    &tasks,
+                    &stale_claims,
+                    &agents,
+                    &messages,
+                    head,
+                    now,
+                );
                 println!("{}", serde_json::to_string(&view)?);
             }
             Action::NarratorHtml { db_path } => {
                 let path = resolve(db_path)?;
                 let store = BoardStore::open(&path)?;
                 let BoardReply::Export {
+                    agents,
                     stale_claims,
+                    messages,
                     tasks,
                     overview,
                     head,
@@ -312,7 +324,15 @@ fn run() -> Result<ExitCode> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_secs() as i64)
                     .unwrap_or(0);
-                let view = project_narrator_view(&overview, &tasks, &stale_claims, head, now);
+                let view = project_narrator_view(
+                    &overview,
+                    &tasks,
+                    &stale_claims,
+                    &agents,
+                    &messages,
+                    head,
+                    now,
+                );
                 print!("{}", render_narrator_html(&view));
             }
             Action::Swarm {

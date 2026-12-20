@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use agent_board::{
     project_narrator_view, render_narrator_html, AgentId, AgentState, ArtifactKind, BoardAgent,
-    BoardClaim, BoardCommand, BoardEdge, BoardError, BoardMessage, BoardReply, ChannelOp, GroupId,
-    GroupStatus, MessageKind, NarratorAttentionKind, NarratorWorkstreamState, ResourceKey, Seq,
-    StallKind, TaskId, TaskPriority, TaskStatus, Topic, WorkspaceMode,
+    BoardClaim, BoardCommand, BoardEdge, BoardError, BoardMessage, BoardReply, ChannelOp,
+    CoordinatorPlan, CoordinatorPlanGoal, CoordinatorPlanThread, GroupId, GroupStatus, MessageKind,
+    NarratorAttentionKind, NarratorWorkstreamState, ResourceKey, Seq, StallKind, TaskId,
+    TaskPriority, TaskStatus, Topic, WorkspaceMode,
 };
 use agent_board::{BoardStore, StoreError};
 
@@ -1211,6 +1212,132 @@ fn overview_keeps_goal_ordered_groups_and_artifact_timeline() {
     assert_eq!(overview.artifacts.len(), 1);
     assert_eq!(overview.artifacts[0].kind, ArtifactKind::Screenshot);
     assert_eq!(overview.artifacts[0].created_at, 4);
+    assert!(overview.plan.is_none());
+}
+
+fn sample_plan() -> CoordinatorPlan {
+    let mut tasks = std::collections::BTreeMap::new();
+    tasks.insert("auditor".into(), "Audit split panes".into());
+    CoordinatorPlan {
+        goal: CoordinatorPlanGoal {
+            title: "Fix split pane layouts".into(),
+            line: "Audit, fix, then verify.".into(),
+        },
+        tasks,
+        threads: vec![CoordinatorPlanThread {
+            id: "t-split".into(),
+            title: "Split pane cards".into(),
+            goal: "Panes share one card.".into(),
+            tasks: vec!["auditor".into()],
+        }],
+    }
+}
+
+#[test]
+fn overview_falls_back_to_the_coordinator_plan_until_board_facts_win() {
+    let dir = BoardDir::new();
+    let store = dir.open();
+    join(&store, "alpha");
+    let plan = sample_plan();
+    let BoardReply::Overview { overview } = store
+        .apply(
+            BoardCommand::SetPlan {
+                agent: id("alpha"),
+                plan: Some(plan.clone()),
+            },
+            1,
+        )
+        .unwrap()
+    else {
+        panic!("expected overview")
+    };
+    assert!(overview.goal.is_none());
+    assert_eq!(overview.plan.as_ref(), Some(&plan));
+    let view = project_narrator_view(&overview, &[], &[], &[], &[], None, 1);
+    assert_eq!(view.headline, "Audit, fix, then verify.");
+
+    store
+        .apply(
+            BoardCommand::SetGoal {
+                agent: id("alpha"),
+                goal: Some("ship the parser".into()),
+            },
+            2,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertGroup {
+                agent: id("alpha"),
+                id: group("parse"),
+                title: "Parse".into(),
+                position: 1,
+                status: GroupStatus::Active,
+                owner: Some(id("alpha")),
+                summary: "parsing".into(),
+            },
+            3,
+        )
+        .unwrap();
+    let BoardReply::Overview { overview } = store.apply(BoardCommand::Overview, 4).unwrap() else {
+        panic!("expected overview")
+    };
+    assert_eq!(overview.goal.as_deref(), Some("ship the parser"));
+    assert_eq!(overview.groups[0].id.as_str(), "parse");
+    assert_eq!(overview.plan.as_ref(), Some(&plan));
+    let view = project_narrator_view(&overview, &[], &[], &[], &[], None, 4);
+    assert_eq!(view.headline, "ship the parser; phase: Parse");
+
+    let err = store
+        .apply(
+            BoardCommand::SetPlan {
+                agent: id("alpha"),
+                plan: Some(CoordinatorPlan {
+                    goal: CoordinatorPlanGoal {
+                        title: String::new(),
+                        line: String::new(),
+                    },
+                    tasks: Default::default(),
+                    threads: Vec::new(),
+                }),
+            },
+            5,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Board(BoardError::Invalid("title"))
+    ));
+    let BoardReply::Overview { overview } = store.apply(BoardCommand::Overview, 6).unwrap() else {
+        panic!("expected overview")
+    };
+    assert_eq!(overview.plan.as_ref(), Some(&plan));
+
+    store
+        .apply(
+            BoardCommand::SetPlan {
+                agent: id("alpha"),
+                plan: None,
+            },
+            7,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::SetGoal {
+                agent: id("alpha"),
+                goal: None,
+            },
+            8,
+        )
+        .unwrap();
+    let BoardReply::Overview { overview } = store.apply(BoardCommand::Overview, 9).unwrap() else {
+        panic!("expected overview")
+    };
+    assert!(overview.plan.is_none());
+    assert!(overview.goal.is_none());
+    let view = project_narrator_view(&overview, &[], &[], &[], &[], None, 9);
+    assert_eq!(view.headline, "No goal set.");
 }
 
 #[test]
@@ -1227,10 +1354,17 @@ fn narrator_view_export_does_not_write_an_empty_board() {
     else {
         panic!("expected export")
     };
-    let view = project_narrator_view(&overview, &tasks, &stale_claims, head, 1);
+    let view = project_narrator_view(&overview, &tasks, &stale_claims, &[], &[], head, 1);
     assert_eq!(view.headline, "No goal set.");
     assert!(view.attention.is_empty());
     assert!(view.workstreams.is_empty());
+    assert!(view.milestones.is_empty());
+    assert!(view.risks.is_empty());
+    assert!(view.threads.is_empty());
+    assert!(view.now.is_empty());
+    assert!(view.feedback_ack.is_none());
+    let json = serde_json::to_value(&view).unwrap();
+    assert!(json.get("feedback_ack").is_none());
     let html = render_narrator_html(&view);
     assert!(html.starts_with("<!DOCTYPE html>"));
     assert!(html.len() < 48 * 1024);
@@ -1343,7 +1477,7 @@ fn narrator_view_reads_goal_groups_failed_tasks_and_stale_claims() {
         panic!("expected export")
     };
     assert_eq!(stale_claims.len(), 1);
-    let view = project_narrator_view(&overview, &tasks, &stale_claims, head, 8);
+    let view = project_narrator_view(&overview, &tasks, &stale_claims, &[], &[], head, 8);
     assert_eq!(view.headline, "ship the parser; phase: Parse");
     let phase = view.phase.expect("phase");
     assert_eq!(phase.label, "Parse");
@@ -1369,6 +1503,274 @@ fn narrator_view_reads_goal_groups_failed_tasks_and_stale_claims() {
         panic!("expected export")
     };
     assert_eq!(after.goal, overview.goal);
+}
+
+#[test]
+fn narrator_view_reads_milestones_risks_roster_and_coordinator_feedback() {
+    let dir = BoardDir::new();
+    let store = dir.open();
+    join_role(&store, "lead", "coordinator");
+    join(&store, "alpha");
+    join(&store, "beta");
+    store
+        .apply(
+            BoardCommand::SetGoal {
+                agent: id("alpha"),
+                goal: Some("ship the parser".into()),
+            },
+            1,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertGroup {
+                agent: id("alpha"),
+                id: group("parse"),
+                title: "Parse".into(),
+                position: 1,
+                status: GroupStatus::Active,
+                owner: Some(id("alpha")),
+                summary: "parsing".into(),
+            },
+            2,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertGroup {
+                agent: id("beta"),
+                id: group("ship"),
+                title: "Ship".into(),
+                position: 2,
+                status: GroupStatus::Done,
+                owner: Some(id("beta")),
+                summary: "landed".into(),
+            },
+            3,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertGroup {
+                agent: id("alpha"),
+                id: group("orphan"),
+                title: "Orphan done".into(),
+                position: 3,
+                status: GroupStatus::Done,
+                owner: None,
+                summary: String::new(),
+            },
+            4,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertGroup {
+                agent: id("beta"),
+                id: group("hold"),
+                title: "Hold".into(),
+                position: 4,
+                status: GroupStatus::Blocked,
+                owner: Some(id("beta")),
+                summary: "waiting".into(),
+            },
+            5,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertTask {
+                agent: id("alpha"),
+                id: task("done"),
+                title: "Landed parse".into(),
+                group: None,
+                owner: Some(id("alpha")),
+                status: TaskStatus::Done,
+                depends_on: Vec::new(),
+                priority: TaskPriority::default(),
+                claimed_resources: Vec::new(),
+            },
+            6,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertTask {
+                agent: id("alpha"),
+                id: task("unowned"),
+                title: "Unowned done".into(),
+                group: None,
+                owner: None,
+                status: TaskStatus::Done,
+                depends_on: Vec::new(),
+                priority: TaskPriority::default(),
+                claimed_resources: Vec::new(),
+            },
+            7,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertTask {
+                agent: id("alpha"),
+                id: task("broken"),
+                title: "Broken parse".into(),
+                group: None,
+                owner: Some(id("alpha")),
+                status: TaskStatus::Failed,
+                depends_on: Vec::new(),
+                priority: TaskPriority::default(),
+                claimed_resources: Vec::new(),
+            },
+            8,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::UpsertTask {
+                agent: id("beta"),
+                id: task("wait"),
+                title: "Wait on schema".into(),
+                group: None,
+                owner: Some(id("beta")),
+                status: TaskStatus::Blocked,
+                depends_on: vec![task("broken")],
+                priority: TaskPriority::default(),
+                claimed_resources: Vec::new(),
+            },
+            9,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::Claim {
+                agent: id("alpha"),
+                resources: keys(&["path:src/lib.rs"]),
+                ttl_secs: 1,
+                note: "editing".into(),
+            },
+            10,
+        )
+        .unwrap();
+    store
+        .apply(
+            post(
+                "alpha",
+                None,
+                "work",
+                "@narrator user feedback: worker copy",
+                None,
+            ),
+            11,
+        )
+        .unwrap();
+    store
+        .apply(
+            post(
+                "lead",
+                None,
+                "work",
+                "@narrator user feedback (default): Switched to a kanban",
+                None,
+            ),
+            12,
+        )
+        .unwrap();
+    store
+        .apply(
+            BoardCommand::Kill {
+                authority: agent_board::MemberAuthority::parse(None),
+                target: id("beta"),
+            },
+            13,
+        )
+        .unwrap();
+    let BoardReply::Export {
+        overview,
+        tasks,
+        stale_claims,
+        agents,
+        messages,
+        head,
+        ..
+    } = store.apply(BoardCommand::Export, 14).unwrap()
+    else {
+        panic!("expected export")
+    };
+    let view = project_narrator_view(
+        &overview,
+        &tasks,
+        &stale_claims,
+        &agents,
+        &messages,
+        head,
+        14,
+    );
+    assert!(view
+        .milestones
+        .iter()
+        .any(|item| item.text.contains("Landed parse")));
+    assert!(view
+        .milestones
+        .iter()
+        .any(|item| item.text.contains("Ship")));
+    assert!(view
+        .milestones
+        .iter()
+        .all(|item| !item.text.contains("Unowned") && !item.text.contains("Orphan")));
+    assert!(view
+        .risks
+        .iter()
+        .any(|item| item.text.contains("Broken parse")));
+    assert!(view
+        .risks
+        .iter()
+        .any(|item| item.text.contains("Wait on schema")));
+    assert!(view.risks.iter().any(|item| item.text.contains("Hold")));
+    assert!(view
+        .risks
+        .iter()
+        .any(|item| item.text.contains("stale claim")));
+    let workstream_ids: Vec<_> = view
+        .workstreams
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let grouped: Vec<_> = view
+        .threads
+        .iter()
+        .flat_map(|thread| thread.workstreams.iter().cloned())
+        .collect();
+    assert_eq!(grouped.len(), workstream_ids.len());
+    for id in &workstream_ids {
+        assert_eq!(grouped.iter().filter(|item| *item == id).count(), 1);
+    }
+    assert!(view.attention.iter().all(|item| item
+        .short
+        .as_ref()
+        .is_some_and(|short| !short.title.is_empty())));
+    assert!(view.workstreams.iter().all(|item| item
+        .short
+        .as_ref()
+        .is_some_and(|short| !short.line.is_empty())));
+    assert!(view.now.contains_key("lead"));
+    assert!(view.now.contains_key("alpha"));
+    assert_eq!(view.now.get("beta").map(String::as_str), Some("Retired"));
+    let ack = view.feedback_ack.as_ref().expect("feedback ack");
+    assert_eq!(ack.text, "Switched to a kanban");
+    assert!(ack.through_seq.is_some());
+    let html = render_narrator_html(&view);
+    assert!(html.contains("Switched to a kanban"));
+    let BoardReply::Export {
+        overview: after,
+        head: after_head,
+        ..
+    } = store.apply(BoardCommand::Export, 15).unwrap()
+    else {
+        panic!("expected export")
+    };
+    assert_eq!(after, overview);
+    assert_eq!(after_head, head);
 }
 
 #[test]
