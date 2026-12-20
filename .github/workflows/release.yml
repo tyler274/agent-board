@@ -1,48 +1,41 @@
 name: Release
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.event_name }}
+  cancel-in-progress: false
 
 jobs:
   package:
-    name: Dry-run cargo package
+    if: >-
+      github.repository == 'tyler274/agent-board' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft))
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    timeout-minutes: 25
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-
-      - name: Install fast Linux linker
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
-
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: "1.99.1"
-
-      - name: Package crates without publishing
-        run: |
-          # Package the workspace together so unpublished path dependencies
-          # resolve from the local tarballs instead of crates.io.
-          cargo package --workspace --locked
-          echo "Packaged crates. This workflow does not publish to crates.io."
+          toolchain: '1.99.1'
+      - run: python3 -B scripts/test_release.py
+      - run: python3 scripts/release.py ${{ github.event_name == 'release' && 'check' || 'dry-run' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   binaries:
-    name: Build ${{ matrix.target }}
+    if: github.event_name == 'release'
+    needs: package
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -56,62 +49,82 @@ jobs:
           - os: windows-2022
             target: x86_64-pc-windows-msvc
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: "1.99.1"
+          toolchain: '1.99.1'
           targets: ${{ matrix.target }}
-
-      - name: Build agent-board
-        run: cargo build -p agent-board-cli --release --locked --target ${{ matrix.target }}
-
-      - name: Stage binary artifact and checksum
-        shell: bash
+      - run: cargo build -p agent-board-cli --release --locked --target ${{ matrix.target }}
+      - shell: bash
         run: |
-          mkdir -p dist
-          if [ -f "target/${{ matrix.target }}/release/agent-board.exe" ]; then
-            cp "target/${{ matrix.target }}/release/agent-board.exe" dist/
-            bin="agent-board.exe"
+          target=${{ matrix.target }}
+          bin=agent-board-$target${{ runner.os == 'Windows' && '.exe' || '' }}
+          mkdir dist
+          cp "target/$target/release/agent-board${{ runner.os == 'Windows' && '.exe' || '' }}" "dist/$bin"
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$bin" > "$bin.sha256"
           else
-            cp "target/${{ matrix.target }}/release/agent-board" dist/
-            bin="agent-board"
+            shasum -a 256 "$bin" > "$bin.sha256"
           fi
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "$bin" > "${bin}.sha256")
-          else
-            (cd dist && shasum -a 256 "$bin" > "${bin}.sha256")
-          fi
-
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: agent-board-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+          overwrite: true
 
-  github-release:
-    name: Publish GitHub Release assets
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [package, binaries]
+  publish:
+    if: github.event_name == 'release'
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.99.1'
+      - run: python3 scripts/release.py check
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - run: python3 scripts/release.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  assets:
+    if: github.event_name == 'release'
+    needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Download binary artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          path: dist
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agent-board-*
+          path: target/dist
           merge-multiple: true
-
-      - name: Create GitHub Release with binaries and checksums
+      - run: |
+          python3 scripts/release.py guard
+          cd target/dist
+          test "$(ls -1 | wc -l)" -eq 6
+          sha256sum -c *.sha256
+          gh release upload "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --clobber
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --generate-notes
-          echo "Created GitHub Release. This workflow does not publish to crates.io."
+          GH_TOKEN: ${{ github.token }}
