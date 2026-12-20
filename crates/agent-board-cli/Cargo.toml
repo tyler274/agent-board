@@ -16,7 +16,7 @@ name = "agent-board"
 path = "src/main.rs"
 
 [dependencies]
-agent-board = { version = "0.2.0", path = "../agent-board" }
+agent-board = { version = "0.2.2", path = "../agent-board" }
 serde_json.workspace = true
 thiserror.workspace = true
 
